@@ -2,6 +2,17 @@
 
 Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
+## Unreleased
+
+### Fixed
+
+- Ordered phase-4emission no longer blocks a Rayon worker while a helper
+  waits for work from that worker's saturated pool. Calls entered from Rayon
+  merge bounded sub-batches on the caller's current pool. Standalone calls
+  retain helper overlap, with nonblocking publication for the finite outer
+  chunk and receiver cleanup before helper join during callback unwinding.
+  Merge panics retain their original payload on both scheduling paths.
+
 ## [v0.7.0](https://github.com/COMBINE-lab/caps-sa/releases/tag/v0.7.0) — 2026-08-13
 
 ### Added
