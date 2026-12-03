@@ -28,6 +28,15 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
   symbols, finite contexts, providers without a representable boundary order,
   and over-budget remaps fall back to the existing comparison sort.
 
+### Fixed
+
+- Ordered phase-4 emission no longer blocks a Rayon worker while a helper
+  waits for work from that worker's saturated pool. Calls entered from Rayon
+  merge bounded sub-batches on the caller's current pool. Standalone calls
+  retain helper overlap, with nonblocking publication for the finite outer
+  chunk and receiver cleanup before helper join during callback unwinding.
+  Merge panics retain their original payload on both scheduling paths.
+
 ### Memory
 
 - The packed seed holds one `(u64, I)` record per selected suffix in each

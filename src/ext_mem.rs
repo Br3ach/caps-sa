@@ -82,10 +82,16 @@ pub struct ExtMemOpts {
     /// var overrides this for one-off benches.
     pub physical_file_count: usize,
     /// Use the bounded ordered phase-4 emitter instead of the default
-    /// chunk collect-then-emit path. This can reduce transient merged
-    /// partition residency on skewed workloads, but is slower on the
-    /// GRCh38 32-thread benchmark because of channel coordination and
-    /// backpressure, so it is opt-in.
+    /// chunk collect-then-emit path. Standalone callers overlap merging on a
+    /// helper thread with serial emission on the calling thread. Calls made
+    /// from a Rayon worker use bounded sub-batches on that worker's current
+    /// pool to avoid waiting for work submitted to a saturated pool. If a
+    /// partition merge fails on the caller-pool route, no positions from that
+    /// sub-batch are emitted. A callback failure on either route may follow an
+    /// emitted prefix. The standalone helper path can also return a later
+    /// merge failure after an earlier prefix was emitted. The mode remains
+    /// opt-in because it changes phase-4 scheduling and transient result
+    /// residency.
     pub ordered_phase4_emit: bool,
     /// Policy for seeding external-memory phase 1 with fixed-depth packed
     /// prefix keys. Disabled by default; pre-encoded dense byte texts can opt
@@ -280,8 +286,9 @@ fn into_io_result(result: Result<(), BuildError<io::Error>>) -> io::Result<()> {
 /// output position to `emit` in lexicographic order.
 ///
 /// Returns an [`io::Error`] if temp-file I/O fails. The callback may also
-/// return an error to abort construction; partial work is discarded and
-/// temp files are cleaned up when their bucket drops.
+/// return an error to abort construction. Temporary bucket state is discarded
+/// and its files are cleaned up when their buckets drop, but positions already
+/// passed to `emit` cannot be rolled back.
 ///
 /// Equivalent in semantics to [`crate::build_in_memory`]: produces a
 /// standard lexicographic suffix array with the "shorter suffix is
@@ -1733,14 +1740,18 @@ where
     lo
 }
 
-/// Phase 4 + 5: parallel-merge partitions in chunks of `num_threads`,
-/// emitting each chunk's results in lex order before starting the next.
+/// Phase 4 + 5: parallel-merge partitions in bounded outer chunks, emitting
+/// each chunk's results in lex order before starting the next.
 ///
-/// Up to `4 × T` partitions are dispatched per chunk so workers can steal
-/// around partition-size skew. Each active merge holds two position/LCP sides;
-/// completed position results are drained sequentially via `emit`. Between
-/// chunks all merge storage is dropped, so residency scales with the bounded
-/// in-flight chunk rather than the total suffix-array length.
+/// Up to `4 × T` partitions are dispatched per outer chunk so workers can
+/// steal around partition-size skew. With ordered emission, standalone callers
+/// merge that chunk on a helper while the caller emits completed partitions in
+/// order. Ordered calls entered from a Rayon worker divide the outer chunk into
+/// sub-batches of at most `T` partitions and emit each sub-batch before merging
+/// the next. Default emission collects the whole outer chunk before emitting
+/// it. Each active merge holds two position/LCP sides. Between outer chunks all
+/// merge storage is dropped, so residency scales with bounded in-flight work
+/// rather than the total suffix-array length.
 #[allow(clippy::too_many_arguments)]
 fn phase4_merge_and_emit<S, I, L, B, E, F>(
     text: &[S],
@@ -1965,9 +1976,138 @@ where
     B: SaLcpBucketStore<I> + Send,
     F: FnMut(u64) -> Result<(), E>,
 {
+    if rayon::current_thread_index().is_some() {
+        return phase4_merge_chunk_ordered_emit_on_caller_pool(
+            text,
+            lp,
+            chunk,
+            max_ctx,
+            emit,
+            dispatch,
+            memo_config,
+            memo_stats,
+            memo_profiled,
+            profile,
+            load_us,
+            merge_us,
+            emit_secs,
+        );
+    }
+
+    phase4_merge_chunk_ordered_emit_with_helper(
+        text,
+        lp,
+        chunk,
+        max_ctx,
+        emit,
+        dispatch,
+        memo_config,
+        memo_stats,
+        memo_profiled,
+        profile,
+        load_us,
+        merge_us,
+        emit_secs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phase4_merge_chunk_ordered_emit_on_caller_pool<S, I, L, B, E, F>(
+    text: &[S],
+    lp: &L,
+    chunk: &mut [B],
+    max_ctx: usize,
+    emit: &mut F,
+    dispatch: LcpDispatch,
+    memo_config: Option<MemoConfig>,
+    memo_stats: &Mutex<MemoStats>,
+    memo_profiled: bool,
+    profile: bool,
+    load_us: &std::sync::atomic::AtomicU64,
+    merge_us: &std::sync::atomic::AtomicU64,
+    emit_secs: &mut f64,
+) -> Result<(), BuildError<E>>
+where
+    S: Symbol,
+    I: Index,
+    L: LimitProvider,
+    SaLcp<I>: BucketRecord,
+    B: SaLcpBucketStore<I> + Send,
+    F: FnMut(u64) -> Result<(), E>,
+{
+    let batch_size = rayon::current_num_threads().max(1);
+    let mut emit_err: Option<E> = None;
+
+    for batch in chunk.chunks_mut(batch_size) {
+        let merged: Vec<Vec<I>> = batch
+            .par_iter_mut()
+            .map(|bucket| -> io::Result<Vec<I>> {
+                merge_one_partition(
+                    text,
+                    lp,
+                    bucket,
+                    max_ctx,
+                    dispatch,
+                    memo_config,
+                    memo_stats,
+                    memo_profiled,
+                    profile,
+                    load_us,
+                    merge_us,
+                )
+            })
+            .collect::<Result<Vec<_>, io::Error>>()?;
+
+        if emit_err.is_none() {
+            let t = Instant::now();
+            'emit_batch: for positions in merged {
+                for pos in positions {
+                    if let Err(err) = emit(pos.to_usize() as u64) {
+                        emit_err = Some(err);
+                        break 'emit_batch;
+                    }
+                }
+            }
+            if profile {
+                *emit_secs += t.elapsed().as_secs_f64();
+            }
+        }
+    }
+
+    if let Some(err) = emit_err {
+        return Err(BuildError::Emit(err));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phase4_merge_chunk_ordered_emit_with_helper<S, I, L, B, E, F>(
+    text: &[S],
+    lp: &L,
+    chunk: &mut [B],
+    max_ctx: usize,
+    emit: &mut F,
+    dispatch: LcpDispatch,
+    memo_config: Option<MemoConfig>,
+    memo_stats: &Mutex<MemoStats>,
+    memo_profiled: bool,
+    profile: bool,
+    load_us: &std::sync::atomic::AtomicU64,
+    merge_us: &std::sync::atomic::AtomicU64,
+    emit_secs: &mut f64,
+) -> Result<(), BuildError<E>>
+where
+    S: Symbol,
+    I: Index,
+    L: LimitProvider,
+    SaLcp<I>: BucketRecord,
+    B: SaLcpBucketStore<I> + Send,
+    F: FnMut(u64) -> Result<(), E>,
+{
     let n_jobs = chunk.len();
-    let channel_bound = (rayon::current_num_threads().max(1) * 2).min(n_jobs).max(1);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, io::Result<Vec<I>>)>(channel_bound);
+    if n_jobs == 0 {
+        return Ok(());
+    }
     let mut pending = std::collections::BTreeMap::<usize, Vec<I>>::new();
     let mut next_to_emit = 0usize;
     let mut received = 0usize;
@@ -1975,11 +2115,17 @@ where
     let mut emit_err: Option<E> = None;
 
     std::thread::scope(|thread_scope| {
+        // Every job attempts to publish at most once. Capacity for the entire
+        // finite outer chunk lets every successful result publish without
+        // waiting behind an output callback that has re-entered Rayon. The
+        // total number of completed partition results remains bounded by
+        // `n_jobs` whether a result is in this channel, in `pending`, or being
+        // emitted.
+        let (tx, rx) = ordered_result_channel::<(usize, io::Result<Vec<I>>)>(n_jobs);
         let worker = thread_scope.spawn(|| {
-            chunk
-                .par_iter_mut()
-                .enumerate()
-                .for_each_with(tx, |tx, (local_idx, bucket)| {
+            let _ = chunk.par_iter_mut().enumerate().try_for_each_with(
+                tx,
+                |tx, (local_idx, bucket)| {
                     let result = merge_one_partition(
                         text,
                         lp,
@@ -1993,28 +2139,35 @@ where
                         load_us,
                         merge_us,
                     );
-                    let _ = tx.send((local_idx, result));
-                });
+                    tx.send((local_idx, result)).map_err(|_| ())
+                },
+            );
         });
 
+        // The receiver is owned by the scope body. If `emit` panics, it is
+        // dropped before `thread::scope` joins the helper, so producer sends
+        // observe disconnection instead of waiting for an undrained receiver.
         while received < n_jobs {
-            let (local_idx, result) = rx
-                .recv()
-                .expect("phase4 worker channel closed before all partitions completed");
+            let Ok((local_idx, result)) = rx.recv() else {
+                break;
+            };
             received += 1;
             match result {
                 Ok(positions) => {
-                    pending.insert(local_idx, positions);
+                    if io_err.is_none() && emit_err.is_none() {
+                        pending.insert(local_idx, positions);
+                    }
                 }
                 Err(err) => {
                     if io_err.is_none() {
                         io_err = Some(err);
                     }
+                    pending.clear();
                 }
             }
 
-            while let Some(positions) = pending.remove(&next_to_emit) {
-                if io_err.is_none() && emit_err.is_none() {
+            if io_err.is_none() && emit_err.is_none() {
+                while let Some(positions) = pending.remove(&next_to_emit) {
                     let t = Instant::now();
                     for pos in positions {
                         // Widen back to the public `u64` emit contract.
@@ -2026,11 +2179,21 @@ where
                     if profile {
                         *emit_secs += t.elapsed().as_secs_f64();
                     }
+                    next_to_emit += 1;
+                    if emit_err.is_some() {
+                        pending.clear();
+                        break;
+                    }
                 }
-                next_to_emit += 1;
             }
         }
-        worker.join().expect("phase4 merge worker panicked");
+        if let Err(payload) = worker.join() {
+            std::panic::resume_unwind(payload);
+        }
+        assert_eq!(
+            received, n_jobs,
+            "phase4 worker channel closed before all partitions completed"
+        );
     });
 
     if let Some(err) = io_err {
@@ -2040,6 +2203,13 @@ where
         return Err(BuildError::Emit(err));
     }
     Ok(())
+}
+
+fn ordered_result_channel<T>(
+    n_jobs: usize,
+) -> (std::sync::mpsc::SyncSender<T>, std::sync::mpsc::Receiver<T>) {
+    debug_assert!(n_jobs > 0);
+    std::sync::mpsc::sync_channel(n_jobs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2886,6 +3056,160 @@ mod tests {
         assert_eq!(got, want, "filter API mismatch on sparse predicate");
     }
 
+    #[derive(Default)]
+    struct FailureGateState {
+        started: bool,
+        release: bool,
+    }
+
+    type FailureGate = std::sync::Arc<(std::sync::Mutex<FailureGateState>, std::sync::Condvar)>;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct MergePanic;
+
+    struct FaultBucket {
+        positions: Vec<u32>,
+        lcps: Vec<u32>,
+        boundaries: Vec<usize>,
+        load_failure_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+        failure_gate: Option<FailureGate>,
+        panic_on_load: bool,
+    }
+
+    impl FaultBucket {
+        fn good(position: u32) -> Self {
+            Self {
+                positions: vec![position],
+                lcps: vec![0],
+                boundaries: vec![0, 1],
+                load_failure_count: None,
+                failure_gate: None,
+                panic_on_load: false,
+            }
+        }
+
+        fn failing(counter: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            Self {
+                positions: Vec::new(),
+                lcps: Vec::new(),
+                boundaries: vec![0, 1],
+                load_failure_count: Some(counter),
+                failure_gate: None,
+                panic_on_load: false,
+            }
+        }
+
+        fn failing_after_signal(
+            counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            gate: FailureGate,
+        ) -> Self {
+            Self {
+                positions: Vec::new(),
+                lcps: Vec::new(),
+                boundaries: vec![0, 1],
+                load_failure_count: Some(counter),
+                failure_gate: Some(gate),
+                panic_on_load: false,
+            }
+        }
+
+        fn panicking() -> Self {
+            Self {
+                positions: Vec::new(),
+                lcps: Vec::new(),
+                boundaries: vec![0, 1],
+                load_failure_count: None,
+                failure_gate: None,
+                panic_on_load: true,
+            }
+        }
+
+        fn injected_load_error(&self) -> io::Error {
+            if let Some(gate) = &self.failure_gate {
+                let (state, condvar) = &**gate;
+                let mut state = state.lock().expect("failure gate mutex poisoned");
+                state.started = true;
+                condvar.notify_all();
+                let (state, timeout) = condvar
+                    .wait_timeout_while(state, std::time::Duration::from_secs(5), |state| {
+                        !state.release
+                    })
+                    .expect("failure gate mutex poisoned while waiting");
+                assert!(
+                    state.release && !timeout.timed_out(),
+                    "callback did not release the injected load failure"
+                );
+            }
+            if let Some(counter) = &self.load_failure_count {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            io::Error::other("injected phase4 load failure")
+        }
+    }
+
+    impl crate::ext_bucket::BucketStore<SaLcp<u32>> for FaultBucket {
+        fn add_slice(&mut self, _records: &[SaLcp<u32>]) -> io::Result<()> {
+            unreachable!("phase4 fault bucket does not accept records")
+        }
+
+        fn mark_boundary(&mut self) {
+            unreachable!("phase4 fault bucket does not accept boundaries")
+        }
+
+        fn total_records(&self) -> usize {
+            if self.load_failure_count.is_some() || self.panic_on_load {
+                1
+            } else {
+                self.positions.len()
+            }
+        }
+
+        fn boundaries(&self) -> &[usize] {
+            &self.boundaries
+        }
+
+        fn load_all(&mut self) -> io::Result<Vec<SaLcp<u32>>> {
+            if self.panic_on_load {
+                std::panic::panic_any(MergePanic);
+            }
+            if self.load_failure_count.is_some() {
+                return Err(self.injected_load_error());
+            }
+            Ok(std::mem::take(&mut self.positions)
+                .into_iter()
+                .zip(std::mem::take(&mut self.lcps))
+                .map(|(pos, lcp)| SaLcp { pos, lcp })
+                .collect())
+        }
+    }
+
+    impl SaLcpBucketStore<u32> for FaultBucket {
+        fn add_soa(&mut self, _positions: &[u32], _lcps: &[u32]) -> io::Result<()> {
+            unreachable!("phase4 fault bucket does not accept records")
+        }
+
+        fn add_soa_reset_first_lcp(&mut self, _positions: &[u32], _lcps: &[u32]) -> io::Result<()> {
+            unreachable!("phase4 fault bucket does not accept records")
+        }
+
+        fn add_slice_reset_first_lcp(&mut self, _records: &[SaLcp<u32>]) -> io::Result<()> {
+            unreachable!("phase4 fault bucket does not accept records")
+        }
+
+        fn load_all_soa(&mut self) -> io::Result<(Vec<u32>, Vec<u32>)> {
+            if self.panic_on_load {
+                std::panic::panic_any(MergePanic);
+            }
+            if self.load_failure_count.is_some() {
+                return Err(self.injected_load_error());
+            }
+            Ok((
+                std::mem::take(&mut self.positions),
+                std::mem::take(&mut self.lcps),
+            ))
+        }
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     enum EmitTestError {
         Stop,
@@ -2912,6 +3236,224 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, BuildError::Emit(EmitTestError::Stop)));
+    }
+
+    #[test]
+    fn ordered_phase4_helper_overlaps_emit_and_preserves_error_precedence() {
+        assert!(rayon::current_thread_index().is_none());
+        let text = b"a";
+        let lp = PlainText::new(text.len());
+        let failure_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let failure_gate: FailureGate = std::sync::Arc::new((
+            std::sync::Mutex::new(FailureGateState::default()),
+            std::sync::Condvar::new(),
+        ));
+        let mut buckets = vec![
+            FaultBucket::good(0),
+            FaultBucket::failing_after_signal(
+                std::sync::Arc::clone(&failure_count),
+                std::sync::Arc::clone(&failure_gate),
+            ),
+        ];
+        let memo_stats = Mutex::new(MemoStats::default());
+        let load_us = std::sync::atomic::AtomicU64::new(0);
+        let merge_us = std::sync::atomic::AtomicU64::new(0);
+        let mut emit_secs = 0.0;
+        let mut calls = 0usize;
+
+        let error = phase4_merge_chunk_ordered_emit(
+            text,
+            &lp,
+            &mut buckets,
+            usize::MAX,
+            &mut |_position| {
+                calls += 1;
+                let (state, condvar) = &*failure_gate;
+                let state = state.lock().expect("failure gate mutex poisoned");
+                let (mut state, timeout) = condvar
+                    .wait_timeout_while(state, std::time::Duration::from_secs(5), |state| {
+                        !state.started
+                    })
+                    .expect("failure gate mutex poisoned while waiting for merge");
+                assert!(
+                    state.started && !timeout.timed_out(),
+                    "later merge did not overlap caller emission"
+                );
+                state.release = true;
+                condvar.notify_all();
+                Err(EmitTestError::Stop)
+            },
+            LcpDispatch::detect(),
+            None,
+            &memo_stats,
+            false,
+            false,
+            &load_us,
+            &merge_us,
+            &mut emit_secs,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, BuildError::Io(_)));
+        assert_eq!(calls, 1);
+        assert_eq!(failure_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn ordered_result_channel_holds_one_publication_per_job() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            const N_JOBS: usize = 8;
+            let (tx, rx) = ordered_result_channel(N_JOBS);
+
+            for job in 0..N_JOBS {
+                tx.try_send(job)
+                    .expect("one publication slot should exist for every job");
+            }
+            assert!(matches!(
+                tx.try_send(N_JOBS),
+                Err(std::sync::mpsc::TrySendError::Full(N_JOBS))
+            ));
+            for expected in 0..N_JOBS {
+                assert_eq!(rx.try_recv().unwrap(), expected);
+            }
+        });
+    }
+
+    fn trigger_ordered_merge_panic() {
+        let text = b"a";
+        let lp = PlainText::new(text.len());
+        let mut buckets = vec![FaultBucket::panicking()];
+        let memo_stats = Mutex::new(MemoStats::default());
+        let load_us = std::sync::atomic::AtomicU64::new(0);
+        let merge_us = std::sync::atomic::AtomicU64::new(0);
+        let mut emit_secs = 0.0;
+
+        let _ = phase4_merge_chunk_ordered_emit(
+            text,
+            &lp,
+            &mut buckets,
+            usize::MAX,
+            &mut |_position| Ok::<(), ()>(()),
+            LcpDispatch::detect(),
+            None,
+            &memo_stats,
+            false,
+            false,
+            &load_us,
+            &merge_us,
+            &mut emit_secs,
+        );
+    }
+
+    #[test]
+    fn ordered_phase4_preserves_merge_panic_payload_on_both_paths() {
+        assert!(rayon::current_thread_index().is_none());
+        let helper_panic = std::panic::catch_unwind(trigger_ordered_merge_panic)
+            .expect_err("helper merge should panic");
+        assert_eq!(helper_panic.downcast_ref::<MergePanic>(), Some(&MergePanic));
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let caller_pool_panic = pool
+            .install(|| std::panic::catch_unwind(trigger_ordered_merge_panic))
+            .expect_err("caller-pool merge should panic");
+        assert_eq!(
+            caller_pool_panic.downcast_ref::<MergePanic>(),
+            Some(&MergePanic)
+        );
+    }
+
+    #[test]
+    fn ordered_phase4_io_error_supersedes_earlier_emit_error_in_outer_chunk() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let text = b"a";
+            let lp = PlainText::new(text.len());
+            let failure_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut buckets = vec![
+                FaultBucket::good(0),
+                FaultBucket::failing(std::sync::Arc::clone(&failure_count)),
+            ];
+            let memo_stats = Mutex::new(MemoStats::default());
+            let load_us = std::sync::atomic::AtomicU64::new(0);
+            let merge_us = std::sync::atomic::AtomicU64::new(0);
+            let mut emit_secs = 0.0;
+            let mut calls = 0usize;
+
+            let error = phase4_merge_chunk_ordered_emit(
+                text,
+                &lp,
+                &mut buckets,
+                usize::MAX,
+                &mut |_position| {
+                    calls += 1;
+                    Err(EmitTestError::Stop)
+                },
+                LcpDispatch::detect(),
+                None,
+                &memo_stats,
+                false,
+                false,
+                &load_us,
+                &merge_us,
+                &mut emit_secs,
+            )
+            .unwrap_err();
+
+            assert!(matches!(error, BuildError::Io(_)));
+            assert_eq!(calls, 1);
+            assert_eq!(failure_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn ordered_phase4_emit_error_stops_before_next_outer_chunk() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let text = b"a";
+            let lp = PlainText::new(text.len());
+            let failure_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut buckets = vec![
+                FaultBucket::good(0),
+                FaultBucket::good(0),
+                FaultBucket::good(0),
+                FaultBucket::good(0),
+                FaultBucket::failing(std::sync::Arc::clone(&failure_count)),
+            ];
+            let mut calls = 0usize;
+
+            let error = phase4_merge_and_emit(
+                text,
+                &lp,
+                &mut buckets,
+                usize::MAX,
+                true,
+                None,
+                false,
+                &mut |_position| {
+                    calls += 1;
+                    Err(EmitTestError::Stop)
+                },
+                LcpDispatch::detect(),
+            )
+            .unwrap_err();
+
+            assert!(matches!(error, BuildError::Emit(EmitTestError::Stop)));
+            assert_eq!(calls, 1);
+            assert_eq!(failure_count.load(std::sync::atomic::Ordering::Relaxed), 0);
+        });
     }
 
     #[test]
