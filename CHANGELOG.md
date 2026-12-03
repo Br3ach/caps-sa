@@ -28,6 +28,14 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
   symbols, finite contexts, providers without a representable boundary order,
   and over-budget remaps fall back to the existing comparison sort.
 
+### Fixed
+
+- Ordered phase-4 emission no longer waits for merge work submitted from a
+  helper thread or keeps the channel receiver alive while an output callback
+  unwinds. It merges bounded sub-batches on the caller's Rayon pool, emits
+  them serially on the calling thread, and emits nothing from a sub-batch
+  whose merge fails.
+
 ### Memory
 
 - The packed seed holds one `(u64, I)` record per selected suffix in each

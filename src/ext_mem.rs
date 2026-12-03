@@ -81,11 +81,14 @@ pub struct ExtMemOpts {
     /// filesystems with high metadata cost. The `CAPS_SA_N_PHYS` env
     /// var overrides this for one-off benches.
     pub physical_file_count: usize,
-    /// Use the bounded ordered phase-4 emitter instead of the default
-    /// chunk collect-then-emit path. This can reduce transient merged
-    /// partition residency on skewed workloads, but is slower on the
-    /// GRCh38 32-thread benchmark because of channel coordination and
-    /// backpressure, so it is opt-in.
+    /// Merge and emit phase-4 partitions in bounded ordered sub-batches
+    /// instead of collecting the default `4 × threads` chunk. Each sub-batch
+    /// holds at most one completed partition per current Rayon worker, then
+    /// emits serially on the calling thread. This can reduce transient merged
+    /// partition residency, but loses merge/emit overlap and adds barriers
+    /// between sub-batches, so it is opt-in.
+    /// If any partition merge in a sub-batch fails, no positions from that
+    /// sub-batch are emitted.
     pub ordered_phase4_emit: bool,
     /// Policy for seeding external-memory phase 1 with fixed-depth packed
     /// prefix keys. Disabled by default; pre-encoded dense byte texts can opt
@@ -1733,14 +1736,17 @@ where
     lo
 }
 
-/// Phase 4 + 5: parallel-merge partitions in chunks of `num_threads`,
-/// emitting each chunk's results in lex order before starting the next.
+/// Phase 4 + 5: parallel-merge partitions in bounded chunks and emit their
+/// results in lexicographic partition order.
 ///
 /// Up to `4 × T` partitions are dispatched per chunk so workers can steal
-/// around partition-size skew. Each active merge holds two position/LCP sides;
-/// completed position results are drained sequentially via `emit`. Between
-/// chunks all merge storage is dropped, so residency scales with the bounded
-/// in-flight chunk rather than the total suffix-array length.
+/// around partition-size skew on the default path. Ordered emission divides
+/// that outer chunk into sub-batches of at most `T` partitions and emits each
+/// sub-batch before merging the next. Each active merge holds two position/LCP
+/// sides. Between batches their completed position results are dropped, so
+/// residency scales with the bounded in-flight batch rather than the total
+/// suffix-array length. The byte bound still depends on the sizes of the
+/// partitions in that batch.
 #[allow(clippy::too_many_arguments)]
 fn phase4_merge_and_emit<S, I, L, B, E, F>(
     text: &[S],
@@ -1965,77 +1971,45 @@ where
     B: SaLcpBucketStore<I> + Send,
     F: FnMut(u64) -> Result<(), E>,
 {
-    let n_jobs = chunk.len();
-    let channel_bound = (rayon::current_num_threads().max(1) * 2).min(n_jobs).max(1);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, io::Result<Vec<I>>)>(channel_bound);
-    let mut pending = std::collections::BTreeMap::<usize, Vec<I>>::new();
-    let mut next_to_emit = 0usize;
-    let mut received = 0usize;
-    let mut io_err: Option<io::Error> = None;
+    let batch_size = rayon::current_num_threads().max(1);
     let mut emit_err: Option<E> = None;
 
-    std::thread::scope(|thread_scope| {
-        let worker = thread_scope.spawn(|| {
-            chunk
-                .par_iter_mut()
-                .enumerate()
-                .for_each_with(tx, |tx, (local_idx, bucket)| {
-                    let result = merge_one_partition(
-                        text,
-                        lp,
-                        bucket,
-                        max_ctx,
-                        dispatch,
-                        memo_config,
-                        memo_stats,
-                        memo_profiled,
-                        profile,
-                        load_us,
-                        merge_us,
-                    );
-                    let _ = tx.send((local_idx, result));
-                });
-        });
+    for batch in chunk.chunks_mut(batch_size) {
+        let merged: Vec<Vec<I>> = batch
+            .par_iter_mut()
+            .map(|bucket| -> io::Result<Vec<I>> {
+                merge_one_partition(
+                    text,
+                    lp,
+                    bucket,
+                    max_ctx,
+                    dispatch,
+                    memo_config,
+                    memo_stats,
+                    memo_profiled,
+                    profile,
+                    load_us,
+                    merge_us,
+                )
+            })
+            .collect::<Result<Vec<_>, io::Error>>()?;
 
-        while received < n_jobs {
-            let (local_idx, result) = rx
-                .recv()
-                .expect("phase4 worker channel closed before all partitions completed");
-            received += 1;
-            match result {
-                Ok(positions) => {
-                    pending.insert(local_idx, positions);
-                }
-                Err(err) => {
-                    if io_err.is_none() {
-                        io_err = Some(err);
+        if emit_err.is_none() {
+            let t = Instant::now();
+            'emit_batch: for positions in merged {
+                for pos in positions {
+                    if let Err(err) = emit(pos.to_usize() as u64) {
+                        emit_err = Some(err);
+                        break 'emit_batch;
                     }
                 }
             }
-
-            while let Some(positions) = pending.remove(&next_to_emit) {
-                if io_err.is_none() && emit_err.is_none() {
-                    let t = Instant::now();
-                    for pos in positions {
-                        // Widen back to the public `u64` emit contract.
-                        if let Err(err) = emit(pos.to_usize() as u64) {
-                            emit_err = Some(err);
-                            break;
-                        }
-                    }
-                    if profile {
-                        *emit_secs += t.elapsed().as_secs_f64();
-                    }
-                }
-                next_to_emit += 1;
+            if profile {
+                *emit_secs += t.elapsed().as_secs_f64();
             }
         }
-        worker.join().expect("phase4 merge worker panicked");
-    });
-
-    if let Some(err) = io_err {
-        return Err(BuildError::Io(err));
     }
+
     if let Some(err) = emit_err {
         return Err(BuildError::Emit(err));
     }
@@ -2886,6 +2860,97 @@ mod tests {
         assert_eq!(got, want, "filter API mismatch on sparse predicate");
     }
 
+    struct FaultBucket {
+        positions: Vec<u32>,
+        lcps: Vec<u32>,
+        boundaries: Vec<usize>,
+        load_failure_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    }
+
+    impl FaultBucket {
+        fn good(position: u32) -> Self {
+            Self {
+                positions: vec![position],
+                lcps: vec![0],
+                boundaries: vec![0, 1],
+                load_failure_count: None,
+            }
+        }
+
+        fn failing(counter: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            Self {
+                positions: Vec::new(),
+                lcps: Vec::new(),
+                boundaries: vec![0, 1],
+                load_failure_count: Some(counter),
+            }
+        }
+
+        fn injected_load_error(&self) -> io::Error {
+            if let Some(counter) = &self.load_failure_count {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            io::Error::other("injected phase4 load failure")
+        }
+    }
+
+    impl crate::ext_bucket::BucketStore<SaLcp<u32>> for FaultBucket {
+        fn add_slice(&mut self, _records: &[SaLcp<u32>]) -> io::Result<()> {
+            unreachable!("phase4 fault bucket does not accept records")
+        }
+
+        fn mark_boundary(&mut self) {
+            unreachable!("phase4 fault bucket does not accept boundaries")
+        }
+
+        fn total_records(&self) -> usize {
+            if self.load_failure_count.is_some() {
+                1
+            } else {
+                self.positions.len()
+            }
+        }
+
+        fn boundaries(&self) -> &[usize] {
+            &self.boundaries
+        }
+
+        fn load_all(&mut self) -> io::Result<Vec<SaLcp<u32>>> {
+            if self.load_failure_count.is_some() {
+                return Err(self.injected_load_error());
+            }
+            Ok(std::mem::take(&mut self.positions)
+                .into_iter()
+                .zip(std::mem::take(&mut self.lcps))
+                .map(|(pos, lcp)| SaLcp { pos, lcp })
+                .collect())
+        }
+    }
+
+    impl SaLcpBucketStore<u32> for FaultBucket {
+        fn add_soa(&mut self, _positions: &[u32], _lcps: &[u32]) -> io::Result<()> {
+            unreachable!("phase4 fault bucket does not accept records")
+        }
+
+        fn add_soa_reset_first_lcp(&mut self, _positions: &[u32], _lcps: &[u32]) -> io::Result<()> {
+            unreachable!("phase4 fault bucket does not accept records")
+        }
+
+        fn add_slice_reset_first_lcp(&mut self, _records: &[SaLcp<u32>]) -> io::Result<()> {
+            unreachable!("phase4 fault bucket does not accept records")
+        }
+
+        fn load_all_soa(&mut self) -> io::Result<(Vec<u32>, Vec<u32>)> {
+            if self.load_failure_count.is_some() {
+                return Err(self.injected_load_error());
+            }
+            Ok((
+                std::mem::take(&mut self.positions),
+                std::mem::take(&mut self.lcps),
+            ))
+        }
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     enum EmitTestError {
         Stop,
@@ -2912,6 +2977,93 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, BuildError::Emit(EmitTestError::Stop)));
+    }
+
+    #[test]
+    fn ordered_phase4_io_error_supersedes_earlier_emit_error_in_outer_chunk() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let text = b"a";
+            let lp = PlainText::new(text.len());
+            let failure_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut buckets = vec![
+                FaultBucket::good(0),
+                FaultBucket::failing(std::sync::Arc::clone(&failure_count)),
+            ];
+            let memo_stats = Mutex::new(MemoStats::default());
+            let load_us = std::sync::atomic::AtomicU64::new(0);
+            let merge_us = std::sync::atomic::AtomicU64::new(0);
+            let mut emit_secs = 0.0;
+            let mut calls = 0usize;
+
+            let error = phase4_merge_chunk_ordered_emit(
+                text,
+                &lp,
+                &mut buckets,
+                usize::MAX,
+                &mut |_position| {
+                    calls += 1;
+                    Err(EmitTestError::Stop)
+                },
+                LcpDispatch::detect(),
+                None,
+                &memo_stats,
+                false,
+                false,
+                &load_us,
+                &merge_us,
+                &mut emit_secs,
+            )
+            .unwrap_err();
+
+            assert!(matches!(error, BuildError::Io(_)));
+            assert_eq!(calls, 1);
+            assert_eq!(failure_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn ordered_phase4_emit_error_stops_before_next_outer_chunk() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let text = b"a";
+            let lp = PlainText::new(text.len());
+            let failure_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut buckets = vec![
+                FaultBucket::good(0),
+                FaultBucket::good(0),
+                FaultBucket::good(0),
+                FaultBucket::good(0),
+                FaultBucket::failing(std::sync::Arc::clone(&failure_count)),
+            ];
+            let mut calls = 0usize;
+
+            let error = phase4_merge_and_emit(
+                text,
+                &lp,
+                &mut buckets,
+                usize::MAX,
+                true,
+                None,
+                false,
+                &mut |_position| {
+                    calls += 1;
+                    Err(EmitTestError::Stop)
+                },
+                LcpDispatch::detect(),
+            )
+            .unwrap_err();
+
+            assert!(matches!(error, BuildError::Emit(EmitTestError::Stop)));
+            assert_eq!(calls, 1);
+            assert_eq!(failure_count.load(std::sync::atomic::Ordering::Relaxed), 0);
+        });
     }
 
     #[test]
