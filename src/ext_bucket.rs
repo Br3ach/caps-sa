@@ -549,7 +549,7 @@ impl<T: BucketRecord> ExtMemBucket<T> {
 /// One physical backing file shared across many [`PooledExtMemBucket`]s.
 ///
 /// Each pooled bucket holds an `Arc<PhysicalFile>` and appends its
-/// flushes at offsets handed out by `cursor.fetch_add()`. `pwrite` is
+/// flushes at offsets reserved by the atomic cursor. `pwrite` is
 /// thread-safe at the kernel level — multiple threads can be inside
 /// `write_at()` on the same fd simultaneously, since the kernel
 /// serialises only by `(fd, offset_range)` and the cursor allocates
@@ -613,6 +613,37 @@ impl BucketPool {
     }
 }
 
+#[derive(Debug)]
+struct PooledExtent {
+    offset: u64,
+    byte_len: usize,
+}
+
+impl PooledExtent {
+    fn reserve(cursor: &AtomicU64, byte_len: usize) -> io::Result<Self> {
+        let advance = u64::try_from(byte_len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pooled extent length exceeds u64",
+            )
+        })?;
+        let offset = cursor
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |offset| {
+                offset.checked_add(advance)
+            })
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "pooled file offset overflow")
+            })?;
+        Ok(Self { offset, byte_len })
+    }
+}
+
+fn extent_byte_len<T: BucketRecord>(records: usize) -> io::Result<usize> {
+    records
+        .checked_mul(T::SIZE)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pooled extent length overflow"))
+}
+
 /// Disk-spilling bucket whose backing storage is a *region* of a
 /// shared [`PhysicalFile`] rather than its own dedicated file. Bytes
 /// from each flush are appended at an atomically-allocated offset and
@@ -625,11 +656,8 @@ pub struct PooledExtMemBucket<T: BucketRecord> {
     phys: Arc<PhysicalFile>,
     buf: Vec<T>,
     buffer_records: usize,
-    /// `(offset, byte_len)` for each on-disk extent, in append order.
-    /// `u32` byte_len bounds an extent to 4 GiB — well above any
-    /// realistic single-flush size at our default
-    /// `buffer_records = 2048`, but checked in debug builds.
-    extents: Vec<(u64, u32)>,
+    /// In-memory descriptors for each on-disk extent, in append order.
+    extents: Vec<PooledExtent>,
     /// Cumulative record counts at each sub-subarray boundary; same
     /// semantics as [`ExtMemBucket::boundaries`].
     boundaries: Vec<usize>,
@@ -653,7 +681,7 @@ impl<T: BucketRecord> PooledExtMemBucket<T> {
     }
 
     /// Serialise `rs` into a per-call byte buffer, allocate a disjoint
-    /// region of the shared file via `cursor.fetch_add`, and `pwrite`
+    /// region of the shared file via the atomic cursor, and `pwrite`
     /// the bytes. Records the extent so `load_all` can recover them.
     ///
     /// The scratch buffer is intentionally per-call rather than held
@@ -670,22 +698,25 @@ impl<T: BucketRecord> PooledExtMemBucket<T> {
         if n_records == 0 {
             return Ok(());
         }
-        let n_bytes = n_records * T::SIZE;
-        debug_assert!(
-            n_bytes <= u32::MAX as usize,
-            "single extent exceeds 4 GiB (n_bytes={n_bytes})",
-        );
+        let n_bytes = extent_byte_len::<T>(n_records)?;
         let mut scratch = vec![0u8; n_bytes];
         for (i, r) in rs.iter().enumerate() {
             r.write_to(&mut scratch[i * T::SIZE..(i + 1) * T::SIZE]);
         }
-        let offset = self
-            .phys
-            .cursor
-            .fetch_add(n_bytes as u64, Ordering::Relaxed);
-        pwrite_all(&self.phys.file, &scratch, offset)?;
-        self.extents.push((offset, n_bytes as u32));
-        self.on_disk += n_records;
+        self.write_extent_bytes(&scratch, n_records)
+    }
+
+    fn write_extent_bytes(&mut self, bytes: &[u8], n_records: usize) -> io::Result<()> {
+        let on_disk = self.on_disk.checked_add(n_records).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pooled bucket record count overflow",
+            )
+        })?;
+        let extent = PooledExtent::reserve(&self.phys.cursor, bytes.len())?;
+        pwrite_all(&self.phys.file, bytes, extent.offset)?;
+        self.extents.push(extent);
+        self.on_disk = on_disk;
         Ok(())
     }
 
@@ -720,21 +751,10 @@ where
         if n_records == 0 {
             return Ok(());
         }
-        let n_bytes = n_records * SaLcp::<I>::SIZE;
-        debug_assert!(
-            n_bytes <= u32::MAX as usize,
-            "single extent exceeds 4 GiB (n_bytes={n_bytes})",
-        );
+        let n_bytes = extent_byte_len::<SaLcp<I>>(n_records)?;
         let mut scratch = vec![0u8; n_bytes];
         write_sa_lcp_records_to_slice(&mut scratch, positions, lcps);
-        let offset = self
-            .phys
-            .cursor
-            .fetch_add(n_bytes as u64, Ordering::Relaxed);
-        pwrite_all(&self.phys.file, &scratch, offset)?;
-        self.extents.push((offset, n_bytes as u32));
-        self.on_disk += n_records;
-        Ok(())
+        self.write_extent_bytes(&scratch, n_records)
     }
 
     fn write_extent_soa_reset_first(&mut self, positions: &[I], lcps: &[I]) -> io::Result<()> {
@@ -743,21 +763,10 @@ where
         if n_records == 0 {
             return Ok(());
         }
-        let n_bytes = n_records * SaLcp::<I>::SIZE;
-        debug_assert!(
-            n_bytes <= u32::MAX as usize,
-            "single extent exceeds 4 GiB (n_bytes={n_bytes})",
-        );
+        let n_bytes = extent_byte_len::<SaLcp<I>>(n_records)?;
         let mut scratch = vec![0u8; n_bytes];
         write_sa_lcp_records_reset_first_to_slice(&mut scratch, positions, lcps);
-        let offset = self
-            .phys
-            .cursor
-            .fetch_add(n_bytes as u64, Ordering::Relaxed);
-        pwrite_all(&self.phys.file, &scratch, offset)?;
-        self.extents.push((offset, n_bytes as u32));
-        self.on_disk += n_records;
-        Ok(())
+        self.write_extent_bytes(&scratch, n_records)
     }
 
     fn write_extent_reset_first_lcp(&mut self, rs: &[SaLcp<I>]) -> io::Result<()> {
@@ -765,21 +774,10 @@ where
         if n_records == 0 {
             return Ok(());
         }
-        let n_bytes = n_records * SaLcp::<I>::SIZE;
-        debug_assert!(
-            n_bytes <= u32::MAX as usize,
-            "single extent exceeds 4 GiB (n_bytes={n_bytes})",
-        );
+        let n_bytes = extent_byte_len::<SaLcp<I>>(n_records)?;
         let mut scratch = vec![0u8; n_bytes];
         write_records_reset_first_lcp_to_slice(&mut scratch, rs);
-        let offset = self
-            .phys
-            .cursor
-            .fetch_add(n_bytes as u64, Ordering::Relaxed);
-        pwrite_all(&self.phys.file, &scratch, offset)?;
-        self.extents.push((offset, n_bytes as u32));
-        self.on_disk += n_records;
-        Ok(())
+        self.write_extent_bytes(&scratch, n_records)
     }
 }
 
@@ -825,8 +823,7 @@ impl<T: BucketRecord> BucketStore<T> for PooledExtMemBucket<T> {
         // when `out` is returned, so it doesn't pin RAM across the
         // many partitions phase 4 processes in parallel.
         let mut scratch: Vec<u8> = Vec::new();
-        for &(offset, byte_len) in &self.extents {
-            let byte_len = byte_len as usize;
+        for &PooledExtent { offset, byte_len } in &self.extents {
             let n_records = byte_len / T::SIZE;
             if scratch.len() < byte_len {
                 scratch.resize(byte_len, 0);
@@ -896,8 +893,7 @@ where
         let mut positions = Vec::with_capacity(total);
         let mut lcps = Vec::with_capacity(total);
         let mut scratch = Vec::new();
-        for &(offset, byte_len) in &self.extents {
-            let byte_len = byte_len as usize;
+        for &PooledExtent { offset, byte_len } in &self.extents {
             if scratch.len() < byte_len {
                 scratch.resize(byte_len, 0);
             }
@@ -1302,6 +1298,98 @@ mod tests {
         assert_eq!(b.total_records(), 0);
         let loaded = b.load_all().unwrap();
         assert!(loaded.is_empty());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn pooled_extent_preserves_byte_length_around_four_gib() {
+        fn check_width<T: BucketRecord>() {
+            let boundary = 1usize << 32;
+            let cursor = AtomicU64::new(0);
+            let mut next_offset = 0;
+            for expected in [boundary - T::SIZE, boundary, boundary + T::SIZE] {
+                let byte_len = extent_byte_len::<T>(expected / T::SIZE).unwrap();
+                let extent = PooledExtent::reserve(&cursor, byte_len).unwrap();
+                assert_eq!(extent.byte_len, expected);
+                assert_eq!(extent.offset, next_offset);
+                next_offset += expected as u64;
+                assert_eq!(cursor.load(Ordering::Relaxed), next_offset);
+            }
+        }
+
+        check_width::<SaLcp<u32>>();
+        check_width::<SaLcp<u64>>();
+    }
+
+    #[test]
+    fn pooled_extent_rejects_byte_count_overflow() {
+        let records = usize::MAX / SaLcp::<u64>::SIZE + 1;
+        let err = extent_byte_len::<SaLcp<u64>>(records).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn pooled_extent_rejects_cursor_overflow_without_advancing() {
+        let cursor = AtomicU64::new(u64::MAX - 16);
+        let err = PooledExtent::reserve(&cursor, 32).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(cursor.load(Ordering::Relaxed), u64::MAX - 16);
+    }
+
+    #[test]
+    fn pooled_writers_round_trip_at_both_record_widths() {
+        fn check_width<I: Index>()
+        where
+            SaLcp<I>: BucketRecord,
+        {
+            let dir = tempdir().unwrap();
+            let pool = BucketPool::new(1, dir.path()).unwrap();
+            let mut bucket =
+                PooledExtMemBucket::<SaLcp<I>>::with_buffer_records(Arc::clone(&pool.files[0]), 1);
+            let record = |pos, lcp| SaLcp {
+                pos: I::from_usize(pos),
+                lcp: I::from_usize(lcp),
+            };
+            let pos = |values: [usize; 2]| values.map(I::from_usize);
+            bucket.add_slice(&[record(1, 11)]).unwrap();
+            bucket.add_slice(&[record(2, 21), record(3, 22)]).unwrap();
+            bucket.add_soa(&pos([4, 5]), &pos([31, 32])).unwrap();
+            bucket
+                .add_soa_reset_first_lcp(&pos([6, 7]), &pos([41, 42]))
+                .unwrap();
+            bucket
+                .add_slice_reset_first_lcp(&[record(8, 51), record(9, 52)])
+                .unwrap();
+            bucket.add_slice(&[record(10, 61)]).unwrap();
+
+            let expected = [
+                record(1, 11),
+                record(2, 21),
+                record(3, 22),
+                record(4, 31),
+                record(5, 32),
+                record(6, 0),
+                record(7, 42),
+                record(8, 0),
+                record(9, 52),
+                record(10, 61),
+            ];
+            assert_eq!(bucket.total_records(), expected.len());
+            assert_eq!(bucket.load_all().unwrap(), expected);
+            let (positions, lcps) = bucket.load_all_soa().unwrap();
+            assert_eq!(positions, expected.map(|record| record.pos));
+            assert_eq!(lcps, expected.map(|record| record.lcp));
+            assert_eq!(bucket.extents.len(), 6);
+            let mut next_offset = 0;
+            for extent in &bucket.extents {
+                assert_eq!(extent.offset, next_offset);
+                next_offset += extent.byte_len as u64;
+            }
+            assert_eq!(next_offset, (expected.len() * SaLcp::<I>::SIZE) as u64);
+        }
+
+        check_width::<u32>();
+        check_width::<u64>();
     }
 
     /// Mirror of `round_trip_with_spill` against the pooled bucket: the
