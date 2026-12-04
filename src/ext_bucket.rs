@@ -627,14 +627,16 @@ impl PooledExtent {
                 "pooled extent length exceeds u64",
             )
         })?;
-        let offset = cursor
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |offset| {
-                offset.checked_add(advance)
-            })
-            .map_err(|_| {
+        let mut offset = cursor.load(Ordering::Relaxed);
+        loop {
+            let end = offset.checked_add(advance).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "pooled file offset overflow")
             })?;
-        Ok(Self { offset, byte_len })
+            match cursor.compare_exchange_weak(offset, end, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Ok(Self { offset, byte_len }),
+                Err(current) => offset = current,
+            }
+        }
     }
 }
 
