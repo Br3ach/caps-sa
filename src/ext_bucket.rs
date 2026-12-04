@@ -1339,6 +1339,69 @@ mod tests {
     }
 
     #[test]
+    fn pooled_extent_reservations_remain_disjoint_under_contention() {
+        use std::{sync::Barrier, sync::mpsc, thread, time::Duration};
+
+        const THREADS: usize = 8;
+        const ATTEMPTS_PER_THREAD: usize = 256;
+        const EXTENT_BYTES: usize = 16;
+        const SUCCESSFUL_RESERVATIONS: usize = THREADS * (ATTEMPTS_PER_THREAD - 1);
+
+        // Leave room for all but one attempt per thread in aggregate.
+        let end = u64::MAX - (EXTENT_BYTES as u64 - 1);
+        let start = end - (SUCCESSFUL_RESERVATIONS * EXTENT_BYTES) as u64;
+        let cursor = Arc::new(AtomicU64::new(start));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let (sender, receiver) = mpsc::channel();
+
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let cursor = Arc::clone(&cursor);
+                let barrier = Arc::clone(&barrier);
+                let sender = sender.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    let results: Vec<_> = (0..ATTEMPTS_PER_THREAD)
+                        .map(|_| PooledExtent::reserve(&cursor, EXTENT_BYTES))
+                        .collect();
+                    sender.send(results).unwrap();
+                })
+            })
+            .collect();
+        drop(sender);
+
+        let mut offsets = Vec::new();
+        let mut overflows = 0;
+        for _ in 0..THREADS {
+            // A stuck retry must fail the test before it can block a join.
+            let results = receiver
+                .recv_timeout(Duration::from_secs(30))
+                .expect("reservation worker did not finish");
+            for result in results {
+                match result {
+                    Ok(extent) => {
+                        assert_eq!(extent.byte_len, EXTENT_BYTES);
+                        offsets.push(extent.offset);
+                    }
+                    Err(err) => {
+                        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+                        overflows += 1;
+                    }
+                }
+            }
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        assert_eq!(overflows, THREADS);
+        offsets.sort_unstable();
+        let expected: Vec<_> = (start..end).step_by(EXTENT_BYTES).collect();
+        assert_eq!(offsets, expected);
+        assert_eq!(cursor.load(Ordering::Relaxed), end);
+    }
+
+    #[test]
     fn pooled_writers_round_trip_at_both_record_widths() {
         fn check_width<I: Index>()
         where
