@@ -1783,9 +1783,8 @@ where
     // already spend on phase 1.
     let chunk_size = rayon::current_num_threads().max(1) * 4;
 
-    // Per-thread CPU-µs accumulators for the two parallel sub-steps. They
-    // add across threads, so the printed values are CPU-time (sum), not
-    // wall-time; the ratio between them still tells us where the work is.
+    // Sum elapsed time across partitions. Parallel intervals can overlap,
+    // so the totals can exceed phase 4 wall time.
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     let profile = std::env::var_os("CAPS_SA_PROFILE").is_some();
     let memo_profiled = profile && collect_memo_stats && memo_config.is_some();
@@ -1835,7 +1834,7 @@ where
     }
     if profile {
         profile_log(&format!(
-            "phase4 breakdown CPU: load {:.3}s merge {:.3}s; wall emit {:.3}s",
+            "phase4 breakdown (summed partition elapsed time): load {:.3}s merge {:.3}s; wall emit {:.3}s",
             load_us.load(AtomicOrdering::Relaxed) as f64 * 1e-6,
             merge_us.load(AtomicOrdering::Relaxed) as f64 * 1e-6,
             emit_secs,
