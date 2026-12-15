@@ -21,49 +21,60 @@ The result is a *standard* lexicographic suffix array with the "shorter suffix s
 
 ## Library: external-memory, streaming
 
-For large inputs, stream the SA out of the disk-spilling sample-sort so it is never fully materialised in RAM. You receive each position, in lex order, through a closure:
+The external builder emits positions in lexicographic order. This example
+requires a fresh `sa.bin` and checks the final buffered write with `flush()`.
+A build or flush error can leave the new file incomplete. Examples using
+`?` assume a function returning `std::io::Result<()>`.
 
 ```rust
 use caps_sa::{ExtMemOpts, build_ext_mem};
+use std::io::Write;
 
 let text = std::fs::read("genome.bin")?;
 let opts = ExtMemOpts::default();
 
-let mut out = std::io::BufWriter::new(std::fs::File::create("sa.bin")?);
+let mut out = std::io::BufWriter::new(std::fs::File::create_new("sa.bin")?);
 build_ext_mem(&text, &opts, |sa_pos| {
-    use std::io::Write;
     out.write_all(&sa_pos.to_le_bytes())   // u64, little-endian
 })?;
+out.flush()?;
 ```
 
 ## Library: sort only a subset
 
-When many positions should be excluded from the sort (e.g. `N`s or inter-sequence spacers in a genome), hand only the positions you want sorted to a `*_for_positions` entry point. The others never enter the sort:
+Pass only the desired suffix starts to `build_ext_mem_for_positions`.
+Here A, C, G, T and N have codes 0 through 4. Skipping the start at N
+leaves N in the text, so `ATA` sorts before `ANATA`. For ASCII input,
+match the letters directly. ASCII puts N before T, reversing that order.
 
 ```rust
-use caps_sa::build_ext_mem_for_positions;
+use caps_sa::{ExtMemOpts, build_ext_mem_for_positions};
 
-let positions: Vec<u64> =
-    (0..text.len() as u64).filter(|&p| text[p as usize] < 4).collect();
-
-build_ext_mem_for_positions(&text, positions, &opts, |sa_pos| {
-    // sa_pos ranges only over the positions you passed in
+let text = [0u8, 4, 0, 3, 0]; // A N A T A
+let positions: Vec<u64> = (0..text.len() as u64)
+    .filter(|&p| text[p as usize] < 4)
+    .collect();
+let mut sorted = Vec::new();
+build_ext_mem_for_positions(&text, positions, &ExtMemOpts::default(), |p| {
+    sorted.push(p);
     Ok(())
 })?;
+assert_eq!(sorted, [4, 2, 0, 3]); // A, ATA, ANATA, TA
 ```
 
 ## CLI
 
-Build the example binary, then construct a suffix array from any byte file. The SA is written as packed little-endian integers; build timing prints to stderr:
+Build the example binary and choose a fresh output path for each run.
+The CLI writes little-endian suffix positions and reports timings on stderr.
 
 ```bash
 cargo build --release --example caps_sa
 
 # in-memory (default) — good for small/medium inputs
-./target/release/examples/caps_sa input.bin sa.bin
+./target/release/examples/caps_sa input.bin input.sa
 
 # external-memory, 16 threads — for genome-scale inputs
-./target/release/examples/caps_sa input.bin sa.bin --ext-mem --threads 16
+./target/release/examples/caps_sa input.bin input.ext.sa --ext-mem --threads 16
 ```
 
 See the [CLI parameters](/caps-sa/reference/cli/) and the [Library API](/caps-sa/reference/api/) for the complete surface.

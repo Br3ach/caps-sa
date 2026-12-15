@@ -2,12 +2,12 @@
 //! reference. Matches a subset of `caps_sa <input> <output> [flags]`:
 //!
 //! ```text
-//! caps_sa <input> <output> [--ext-mem] [--subproblem-count N] [--threads N]
+//! caps_sa <input> <output> [--ext-mem | --in-mem-ss] [--subproblem-count N] [--threads N]
 //! ```
 //!
-//! `<input>` is read as a raw byte file. The suffix array is written to
-//! `<output>` as a packed little-endian `u64[]`. Timing of the SA build
-//! (excluding I/O) is printed to stderr.
+//! `<input>` is read as raw bytes. The output contains little-endian positions.
+//! In-memory merge sort writes `u32` when all offsets fit and `u64` otherwise.
+//! Both streaming modes write `u64` and include buffered writes in the build time.
 //!
 //! Build with `cargo build --release --example caps_sa`.
 

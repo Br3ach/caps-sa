@@ -53,29 +53,32 @@ use caps_sa::build_in_memory;
 
 let text = b"banana";
 let sa: Vec<u32> = build_in_memory(text);
+assert_eq!(sa, [5, 3, 1, 0, 4, 2]);
 // `sa` is the standard lexicographic suffix array of `text`. The
 // index type is generic — pick `u32`, `u64`, or `usize` for your input.
 ```
 
-For large inputs, stream the SA from disk-spilling buckets so the
-output is never fully materialised in RAM:
+The external builder emits one position at a time. For large inputs, write
+each position as it arrives. The examples using `?` assume a function
+returning `std::io::Result<()>`.
 
 ```rust
 use caps_sa::{ExtMemOpts, build_ext_mem};
 
 let opts = ExtMemOpts::default();
-build_ext_mem(&text, &opts, |sa_pos| {
-    // `sa_pos` is the next suffix position in lex order.
-    // The caller streams these straight to disk / a packed array.
+let mut sa = Vec::new();
+build_ext_mem(b"banana", &opts, |p| {
+    sa.push(p);
     Ok(())
 })?;
+assert_eq!(sa, [5, 3, 1, 0, 4, 2]);
 ```
 
 Inputs with many repeated long contexts can opt into bounded geometric LCP
 memoization during the final partition merges:
 
 ```rust
-use caps_sa::LcpMemoizationPolicy;
+use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
 
 let opts = ExtMemOpts::default()
     .lcp_memoization(LcpMemoizationPolicy::geometric());
@@ -85,19 +88,24 @@ The direct path remains the default. See
 [`docs/geometric-memoization.md`](docs/geometric-memoization.md) for the policy
 fields, ownership model, and measured workloads.
 
-For workflows that sort only a subset of positions (e.g. STAR-style
-genome indexing where many positions are filtered out — N's, spacers),
-hand only the positions you want sorted to `*_for_positions`. The
-others never enter the sort:
+Pass only the desired suffix starts to `build_ext_mem_for_positions`.
+Here A, C, G, T and N have codes 0 through 4. Skipping the start at N
+leaves N in the text, so `ATA` sorts before `ANATA`. For ASCII input,
+match the letters directly. ASCII puts N before T, reversing that order.
 
 ```rust
-use caps_sa::build_ext_mem_for_positions;
+use caps_sa::{ExtMemOpts, build_ext_mem_for_positions};
 
-let positions: Vec<u64> =
-    (0..text.len() as u64).filter(|&p| text[p as usize] < 4).collect();
-build_ext_mem_for_positions(&text, positions, &opts, |sa_pos| {
+let text = [0u8, 4, 0, 3, 0]; // A N A T A
+let positions: Vec<u64> = (0..text.len() as u64)
+    .filter(|&p| text[p as usize] < 4)
+    .collect();
+let mut sorted = Vec::new();
+build_ext_mem_for_positions(&text, positions, &ExtMemOpts::default(), |p| {
+    sorted.push(p);
     Ok(())
 })?;
+assert_eq!(sorted, [4, 2, 0, 3]); // A, ATA, ANATA, TA
 ```
 
 ## Algorithm
