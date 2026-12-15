@@ -13,6 +13,9 @@ caps_sa <input> <output> [--ext-mem | --in-mem-ss] [--subproblem-count N] [--thr
 
 Two positional arguments are required.
 
+The output must be a different file from the input. Existing output files are truncated. An I/O error can leave a partial output.
+Both count options require a nonnegative integer. A missing, malformed or out-of-range value exits with status 2. Thread counts above the Rayon limit are rejected. If the system cannot start the requested workers, the CLI exits with status 1.
+
 ## Positional arguments
 
 | Argument | Description |

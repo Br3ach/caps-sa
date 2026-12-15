@@ -4,6 +4,11 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ## Unreleased
 
+### Fixed
+
+- Protect the CLI input when the output refers to the same file.
+- Report missing and malformed numeric CLI options without panicking.
+
 ### Added
 
 - Opt-in `PackedPrefixSeedPolicy` for seeding external-memory phase-1 sorts
