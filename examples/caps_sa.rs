@@ -29,6 +29,15 @@ struct Args {
     threads: Option<usize>,
 }
 
+fn count_option(args: &[String], i: usize) -> usize {
+    args.get(i + 1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            eprintln!("error: {} expects a nonnegative integer", args[i]);
+            process::exit(2);
+        })
+}
+
 fn parse_args() -> Args {
     let argv: Vec<String> = env::args().collect();
     let mut positional: Vec<String> = Vec::new();
@@ -48,17 +57,11 @@ fn parse_args() -> Args {
                 i += 1;
             }
             "--subproblem-count" => {
-                subproblem_count = argv[i + 1]
-                    .parse()
-                    .expect("--subproblem-count expects a positive integer");
+                subproblem_count = count_option(&argv, i);
                 i += 2;
             }
             "--threads" => {
-                threads = Some(
-                    argv[i + 1]
-                        .parse()
-                        .expect("--threads expects a positive integer"),
-                );
+                threads = Some(count_option(&argv, i));
                 i += 2;
             }
             "--help" | "-h" => {
@@ -91,6 +94,50 @@ fn parse_args() -> Args {
     }
 }
 
+fn open_input(path: &std::path::Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Keep the input handle live while opening the output. Deny only
+        // write sharing, including writes through a different name.
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+    options.open(path)
+}
+
+#[cfg(windows)]
+fn create_output(_input: &fs::File, path: &std::path::Path) -> std::io::Result<fs::File> {
+    // The input handle's sharing mode rejects aliases before truncation.
+    fs::File::create(path)
+}
+
+#[cfg(unix)]
+fn create_output(input: &fs::File, path: &std::path::Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    // Defer truncation until we have checked the actual open handles.
+    let output = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    let dest = output.metadata()?;
+    let src = input.metadata()?;
+    if (src.dev(), src.ino()) == (dest.dev(), dest.ino()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "input and output refer to the same file",
+        ));
+    }
+    if dest.is_file() {
+        output.set_len(0)?;
+    }
+    Ok(output)
+}
+
 fn main() -> std::io::Result<()> {
     let args = parse_args();
 
@@ -102,7 +149,9 @@ fn main() -> std::io::Result<()> {
     }
 
     let read_start = Instant::now();
-    let text = fs::read(&args.input)?;
+    let mut input = open_input(&args.input)?;
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(&mut input, &mut text)?;
     let read_elapsed = read_start.elapsed();
     eprintln!(
         "read: n={} bytes in {:.3}s",
@@ -128,7 +177,7 @@ fn main() -> std::io::Result<()> {
             build_elapsed.as_secs_f64()
         );
         let write_start = Instant::now();
-        let mut writer = BufWriter::new(fs::File::create(&args.output)?);
+        let mut writer = BufWriter::new(create_output(&input, &args.output)?);
         let mut buf = [0u8; 4];
         for v in &sa {
             buf.copy_from_slice(&v.to_le_bytes());
@@ -142,7 +191,7 @@ fn main() -> std::io::Result<()> {
         // shape; the only difference is whether the working buckets
         // are disk-backed (ext-mem) or RAM-only (in-mem-ss).
         let opts = ExtMemOpts::default().subproblem_count(args.subproblem_count);
-        let writer = std::cell::RefCell::new(BufWriter::new(fs::File::create(&args.output)?));
+        let writer = std::cell::RefCell::new(BufWriter::new(create_output(&input, &args.output)?));
         let mut count = 0usize;
         let mode_label = if args.ext_mem { "ext-mem" } else { "in-mem-ss" };
         let build_start = Instant::now();
@@ -178,7 +227,7 @@ fn main() -> std::io::Result<()> {
             build_elapsed.as_secs_f64()
         );
         let write_start = Instant::now();
-        let mut writer = BufWriter::new(fs::File::create(&args.output)?);
+        let mut writer = BufWriter::new(create_output(&input, &args.output)?);
         let mut buf = [0u8; 8];
         for v in &sa {
             buf.copy_from_slice(&v.to_le_bytes());
@@ -190,4 +239,26 @@ fn main() -> std::io::Result<()> {
 
     eprintln!("write: {:.3}s", write_elapsed.as_secs_f64());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_input_aliases_and_truncates_distinct_outputs() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("input");
+        let alias = dir.path().join("alias");
+        let distinct = dir.path().join("output");
+        fs::write(&source, b"banana")?;
+        fs::hard_link(&source, &alias)?;
+        fs::write(&distinct, b"old content")?;
+        let input = open_input(&source)?;
+        assert!(create_output(&input, &source).is_err());
+        assert!(create_output(&input, &alias).is_err());
+        assert_eq!(fs::read(&source)?, b"banana");
+        assert_eq!(create_output(&input, &distinct)?.metadata()?.len(), 0);
+        Ok(())
+    }
 }
