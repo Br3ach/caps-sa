@@ -6,6 +6,8 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ### Fixed
 
+- Protect the CLI input when the output refers to the same file.
+- Report missing and malformed numeric CLI options without panicking.
 - Ordered phase-4emission no longer blocks a Rayon worker while a helper
   waits for work from that worker's saturated pool. Calls entered from Rayon
   merge bounded sub-batches on the caller's current pool. Standalone calls
