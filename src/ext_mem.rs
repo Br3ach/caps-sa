@@ -256,7 +256,7 @@ fn read_env_bool(name: &str) -> bool {
 /// an application-specific error.
 #[derive(Debug)]
 pub enum BuildError<E> {
-    /// Temporary-file or bucket I/O failed inside caps-sa.
+    /// An explicit suffix start was invalid, or temporary-file or bucket I/O failed.
     Io(io::Error),
     /// The caller's output callback rejected an emitted suffix-array
     /// position.
@@ -321,6 +321,12 @@ where
     into_io_result(try_build_ext_mem_with(text, lp, opts, emit))
 }
 
+// The last position, rather than the length, must fit. Checking it
+// directly avoids forming 2^32 in a possibly 32-bit usize.
+fn positions_fit_u32(text_len: usize) -> bool {
+    u32::try_from(text_len.saturating_sub(1)).is_ok()
+}
+
 /// Generic-error variant of [`build_ext_mem_with`].
 pub fn try_build_ext_mem_with<S, L, E, F>(
     text: &[S],
@@ -337,7 +343,7 @@ where
     // (n ≤ 2^32), use the narrow record type to halve all the SaLcp
     // bytes — bucket disk I/O, phase-1 records, and the per-partition
     // load in phase 4.
-    if text.len() <= u32::MAX as usize + 1 {
+    if positions_fit_u32(text.len()) {
         build_ext_mem_inner::<S, u32, L, E, F>(
             text,
             PositionSource::Identity(text.len()),
@@ -366,7 +372,9 @@ where
 /// pathology: pass only the ACGT-starting positions and the
 /// spacer-suffix work disappears.
 ///
-/// `positions` does not need to be pre-sorted in any way.
+/// Starts may be unsorted or repeated. Each must lie in `0..text.len()`.
+/// An out-of-range start returns [`io::ErrorKind::InvalidInput`] before
+/// any positions are emitted.
 pub fn build_ext_mem_for_positions<S, F>(
     text: &[S],
     positions: Vec<u64>,
@@ -440,7 +448,7 @@ where
     F: FnMut(u64) -> Result<(), E>,
 {
     // The source borrows the vector until the inner builder returns.
-    if text.len() <= u32::MAX as usize + 1 {
+    if positions_fit_u32(text.len()) {
         build_ext_mem_inner::<S, u32, L, E, F>(
             text,
             PositionSource::Subset(&positions),
@@ -544,7 +552,7 @@ where
     Pred: Fn(u64) -> bool + Send + Sync,
 {
     let filtered = FilteredSource::new(text.len(), keep);
-    if text.len() <= u32::MAX as usize + 1 {
+    if positions_fit_u32(text.len()) {
         build_ext_mem_inner::<S, u32, L, E, F>(
             text,
             PositionSource::Filtered(filtered),
@@ -599,7 +607,7 @@ where
     let part_factory = |j: usize| phase3_pool.new_bucket::<SaLcp<I>>(j);
 
     let t = Instant::now();
-    let pivots = phase0_presample_pivots::<S, I, L>(text, lp, &source, p, opts, dispatch);
+    let pivots = phase0_presample_pivots::<S, I, L>(text, lp, &source, p, opts, dispatch)?;
     profile_log(&format!(
         "phase0 (presample pivots)  {:.3}s",
         t.elapsed().as_secs_f64()
@@ -770,7 +778,7 @@ where
     L: LimitProvider,
     F: FnMut(u64) -> Result<(), E>,
 {
-    if text.len() <= u32::MAX as usize + 1 {
+    if positions_fit_u32(text.len()) {
         build_in_memory_ss_inner::<S, u32, L, E, F>(
             text,
             PositionSource::Identity(text.len()),
@@ -790,7 +798,7 @@ where
 }
 
 /// Subset-positions variant of [`build_in_memory_sample_sort`]. Same
-/// shape as [`build_ext_mem_for_positions`].
+/// position range and error behavior as [`build_ext_mem_for_positions`].
 pub fn build_in_memory_sample_sort_for_positions<S, F>(
     text: &[S],
     positions: Vec<u64>,
@@ -858,7 +866,7 @@ where
     L: LimitProvider,
     F: FnMut(u64) -> Result<(), E>,
 {
-    if text.len() <= u32::MAX as usize + 1 {
+    if positions_fit_u32(text.len()) {
         build_in_memory_ss_inner::<S, u32, L, E, F>(
             text,
             PositionSource::Subset(&positions),
@@ -1114,7 +1122,7 @@ impl<'a> PositionSource<'a> {
     /// integer range on the fly; for [`PositionSource::Subset`] it
     /// reads from the caller's slice; for [`PositionSource::Filtered`]
     /// it walks the predicate forward from the right text block.
-    fn fill_chunk<I: Index>(&self, start: usize, dst: &mut [I]) {
+    fn fill_chunk<I: Index>(&self, text_len: usize, start: usize, dst: &mut [I]) -> io::Result<()> {
         match self {
             Self::Identity(_) => {
                 for (i, slot) in dst.iter_mut().enumerate() {
@@ -1124,11 +1132,20 @@ impl<'a> PositionSource<'a> {
             Self::Subset(p) => {
                 let end = start + dst.len();
                 for (slot, &v) in dst.iter_mut().zip(p[start..end].iter()) {
+                    // Validate during the copy. Narrowing first could turn
+                    // an invalid u64 into a valid but unrelated u32 start.
+                    if v >= text_len as u64 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("suffix start {v} outside text of length {text_len}"),
+                        ));
+                    }
                     *slot = I::from_usize(v as usize);
                 }
             }
             Self::Filtered(f) => f.fill_chunk(start, dst),
         }
+        Ok(())
     }
 }
 
@@ -1231,7 +1248,7 @@ where
 
             // In-memory sort of this subarray with LCP maintenance.
             let mut sa: Vec<I> = vec![I::zero(); len];
-            source.fill_chunk(start, &mut sa);
+            source.fill_chunk(text.len(), start, &mut sa)?;
             let mut sa_w = vec![I::zero(); len];
             let mut lcp_arr = vec![I::zero(); len];
             let mut lcp_w = vec![I::zero(); len];
@@ -1293,6 +1310,16 @@ fn sample_target_total(n: usize, p: usize) -> usize {
     p.saturating_mul(per).clamp(p, n)
 }
 
+// The rank fits because i < parts, but the product can overflow before
+// division, even at ordinary sample counts on 32-bit hosts.
+fn sample_rank(n: usize, i: usize, parts: usize) -> usize {
+    debug_assert!(i < parts);
+    match i.checked_mul(n) {
+        Some(product) => product / parts,
+        None => (i as u128 * n as u128 / parts as u128) as usize,
+    }
+}
+
 /// Pick `count` evenly-spaced elements from a slice. Deterministic, which
 /// keeps the algorithm reproducible without an RNG dependency.
 fn evenly_spaced<T: Copy>(xs: &[T], count: usize) -> Vec<T> {
@@ -1307,7 +1334,7 @@ fn evenly_spaced<T: Copy>(xs: &[T], count: usize) -> Vec<T> {
     // i.e. evenly-spaced midpoints. Avoids both endpoints — keeps pivots
     // away from extreme corners of the order.
     (0..count)
-        .map(|i| xs[(2 * i + 1) * n / (2 * count)])
+        .map(|i| xs[sample_rank(n, 2 * i + 1, 2 * count)])
         .collect()
 }
 
@@ -1345,7 +1372,9 @@ where
     );
 
     // p-1 pivots at evenly-spaced ranks across the sorted sample pool.
-    (1..p).map(|j| samples[(j * n_samples) / p]).collect()
+    (1..p)
+        .map(|j| samples[sample_rank(n_samples, j, p)])
+        .collect()
 }
 
 /// Phase 3: walk each subarray *in parallel*, load it into RAM,
@@ -1448,7 +1477,7 @@ fn phase0_presample_pivots<S, I, L>(
     p: usize,
     opts: &ExtMemOpts,
     dispatch: LcpDispatch,
-) -> Vec<I>
+) -> io::Result<Vec<I>>
 where
     S: Symbol,
     I: Index,
@@ -1456,7 +1485,7 @@ where
 {
     let n = source.len();
     if p <= 1 || n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // PositionSource::fill_chunk is substantially cheaper for a contiguous
@@ -1473,11 +1502,11 @@ where
         let len = BLOCK.min(n - start);
         let base = sample.len();
         sample.resize(base + len, I::zero());
-        source.fill_chunk(start, &mut sample[base..]);
+        source.fill_chunk(text.len(), start, &mut sample[base..])?;
         start += stride;
     }
     if sample.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let m = sample.len();
@@ -1495,7 +1524,7 @@ where
         dispatch,
     );
 
-    (1..p).map(|i| sample[(i * m / p).min(m - 1)]).collect()
+    Ok((1..p).map(|i| sample[sample_rank(m, i, p)]).collect())
 }
 
 /// Prepare the optional packed seed only after all cheap eligibility checks.
@@ -1567,7 +1596,7 @@ where
         }
 
         let mut sa: Vec<I> = vec![I::zero(); len];
-        source.fill_chunk(start, &mut sa);
+        source.fill_chunk(text.len(), start, &mut sa)?;
         let mut sa_w = vec![I::zero(); len];
         let mut lcp_arr = vec![I::zero(); len];
         let mut lcp_w = vec![I::zero(); len];
@@ -2744,10 +2773,52 @@ mod tests {
         out
     }
 
+    #[test]
+    fn sample_ranks_preserve_large_products() {
+        let p = 8192;
+        let n = sample_target_total(1 << 24, p);
+        assert_eq!(n, 548_864);
+        assert_eq!(sample_rank(n, p - 1, p), 548_797);
+        // Force overflow in the intermediate product on every target.
+        assert_eq!(sample_rank(usize::MAX, 2, 3), usize::MAX / 3 * 2);
+    }
+
+    #[test]
+    fn streaming_subsets_reject_invalid_starts_before_emission() {
+        let dir = tempdir().unwrap();
+        let mut late = vec![0u64; 131];
+        late[130] = 1; // Outside the first 64 entries sampled with two partitions.
+        for (text, starts, parts) in [
+            (&b"a"[..], vec![1u64 << 32], 1),
+            (b"a", vec![0, 1], 2),
+            (b"a", late, 2),
+            (b"", vec![0], 1),
+        ] {
+            let opts = ExtMemOpts::default()
+                .work_dir(dir.path())
+                .physical_file_count(1)
+                .subproblem_count(parts);
+            for external in [false, true] {
+                let emit = |_| panic!("invalid subset reached the emitter");
+                let result = if external {
+                    build_ext_mem_for_positions(text, starts.clone(), &opts, emit)
+                } else {
+                    build_in_memory_sample_sort_for_positions(text, starts.clone(), &opts, emit)
+                };
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+                assert!(dir.path().read_dir().unwrap().next().is_none());
+            }
+        }
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn subset_context_preserves_other_lengths_and_smaller_limits() {
         let n = 1usize << 32;
+        assert!(positions_fit_u32(0));
+        assert!(positions_fit_u32(n - 1));
+        assert!(positions_fit_u32(n));
+        assert!(!positions_fit_u32(n + 1));
         let opts = ExtMemOpts::default();
         assert_eq!(subset_opts(n - 1, &opts).max_context, usize::MAX);
         assert_eq!(subset_opts(n + 1, &opts).max_context, usize::MAX);
@@ -2790,7 +2861,8 @@ mod tests {
             65,
             &subset_opts(text.len(), &ExtMemOpts::default()),
             LcpDispatch::detect(),
-        );
+        )
+        .unwrap();
         assert_eq!(pivots.len(), 64);
         assert!(pivots.is_sorted());
 

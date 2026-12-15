@@ -20,7 +20,7 @@ Two positional arguments are required.
 | `<input>` | Path to the input file, read as a raw byte string (each byte is one `u8` symbol). |
 | `<output>` | Path the suffix array is written to, as a packed little-endian integer array. |
 
-The output is `u32[]` when the in-memory path runs on an input ≤ 4 GiB, and `u64[]` for the sample-sort paths (`--ext-mem` / `--in-mem-ss`), which always emit `u64`.
+The default in-memory merge sort writes `u32[]` for inputs up to and including 4 GiB and `u64[]` for larger inputs. Both sample-sort modes always write `u64[]`.
 
 ## Options
 
@@ -32,7 +32,7 @@ The output is `u32[]` when the in-memory path runs on an input ≤ 4 GiB, and `u
 | `--threads N` | all cores | Size of the Rayon worker pool. Omit to use every logical CPU. |
 | `-h`, `--help` | — | Print usage and exit. |
 
-`--ext-mem` and `--in-mem-ss` are mutually exclusive; with neither, the plain in-memory parallel merge-sort runs.
+Choose one sample-sort flag. If both are supplied, `--ext-mem` takes precedence. With neither, the plain in-memory parallel merge sort runs.
 
 ## Examples
 
@@ -49,11 +49,15 @@ caps_sa reads.bin reads.sa --in-mem-ss --threads 16
 
 ## Output on stderr
 
-The build prints timing (excluding I/O) so the tool can be used as a benchmark harness:
+The CLI reports input time separately. The default mode times sorting and
+writing separately. In either streaming mode the build timer includes
+emission and buffered writes. The final flush occurs after that timer stops,
+and the separate write time is reported as zero. Each input byte contributes
+one suffix position. A small illustrative run might print the following.
 
 ```text
-read: n=3117275501 bytes in 1.842s
-build: mode=ext-mem(u64,stream) n=3099750911 entries in 628.301s
+read: n=60 bytes in 0.000s
+build: mode=ext-mem(u64,stream) n=60 entries in 0.001s
 write: 0.000s
 ```
 

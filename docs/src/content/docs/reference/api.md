@@ -42,7 +42,7 @@ where S: Symbol, F: FnMut(u64) -> io::Result<()>;
 ```
 
 - **`build_ext_mem`** — disk-spilling sample-sort; peak RAM `~O(text + n/p)`. The default for genome-scale inputs.
-- **`build_ext_mem_for_positions`** — as above, but only the supplied positions enter the sort (filter out `N`s, spacers, …).
+- **`build_ext_mem_for_positions`** sorts only the supplied positions. Both streaming subset builders retain duplicates and require starts in `0..text.len()`. An out-of-range start causes an `InvalidInput` error before emission.
 - **`build_in_memory_sample_sort`** — identical streaming interface with RAM-only buckets.
 
 Each has a `_with` variant taking a [`LimitProvider`](#segmented-texts), and a `try_*` variant whose closure returns your own error type `E` (yielding `Result<(), BuildError<E>>`) instead of `io::Error`. For example: `build_ext_mem_with`, `try_build_ext_mem`, `build_ext_mem_for_filter`.
@@ -121,7 +121,8 @@ fn boundary_rank(&self) -> Option<caps_sa::BoundaryRank> {
 ```
 
 `boundary_rank()` describes comparator semantics; it does not activate the
-optimization. Unsupported builds fall back without changing output.
+optimization. The fallback preserves comparator order and multiplicity.
+Suffixes that compare equal may appear in a different relative order.
 
 External builds with explicit positions also fall back at exactly 2^32
 symbols, even for distinct input positions. Overlapping samples can repeat
@@ -203,7 +204,8 @@ allocating the suffix array. For explicit subsets, every selected start must
 fit. The generic subset builder compares the smaller of `max_context` and
 `text.len().saturating_sub(1)` with `Index::MAX_STORED_LCP`. A custom index
 can specify the largest prefix length it can store without loss. The
-default of zero selects `usize` working arrays for nonzero bounds.
+default of zero selects `usize` working arrays for nonzero bounds. Each
+selected index must round-trip through `to_usize` and `from_usize`.
 
 ```rust
 pub trait Index: Copy + Eq + Ord + Send + Sync + /* … */ {
@@ -236,6 +238,14 @@ ends. `PlainText` (the default `LimitProvider`) imposes no boundaries and
 monomorphizes to the same code as the un-segmented path, so there is no cost
 when you don't need segments.
 
+For every prefix up to `max_context` symbols long, a custom boundary
+order must keep all suffixes sharing that prefix together.
+For example, place an ending suffix consistently before all continuations
+or after all continuations. A position tie-break can resolve equal lengths.
+
 ## Errors
 
-The plain builders return `std::io::Result<()>`. The `try_*` builders return `Result<(), BuildError<E>>`, where `E` is the error type your `emit` closure produces — letting you abort a build with your own error rather than forcing it through `io::Error`.
+Streaming builders return `std::io::Result<()>`. Their `try_*` variants
+return `Result<(), BuildError<E>>`, preserving your callback's error
+type `E` in `BuildError::Emit`. An out-of-range subset start produces an
+`InvalidInput` I/O error, wrapped in `BuildError::Io` for `try_*` calls.

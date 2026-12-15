@@ -250,9 +250,9 @@ fn sort_positions<S: Symbol, I: Index, L: LimitProvider>(
 /// of `sa` are the suffix positions to sort (typically an identity
 /// permutation at the top level). All other buffers are scratch / output.
 ///
-/// Post: `sa` is sorted in ascending lexicographic order on
-/// `text[sa[i]..]`; `lcp_arr[0] = 0` and `lcp_arr[i] = lcp(text[sa[i-1]..],
-/// text[sa[i]..])` for `i >= 1`.
+/// Post: `sa` is sorted under the configured context and boundary order.
+/// The first LCP is zero. Each later entry is the adjacent common prefix
+/// bounded by `max_ctx` and the logical lengths of both suffixes.
 ///
 /// Visible to the rest of the crate so the external-memory path can sort
 /// individual subarrays of positions using the same kernel.
@@ -389,7 +389,8 @@ fn merge_sort_ping_pong<S, I, L>(
 /// LCP-enhanced two-way merge of two sorted suffix arrays.
 ///
 /// `x` / `lcp_x` and `y` / `lcp_y` must each be sorted with `lcp_*[0] == 0`
-/// and `lcp_*[i] = lcp(arr[i-1], arr[i])` for `i >= 1`. The result is written
+/// and adjacent LCPs bounded by the same context and suffix limits as
+/// this merge. The result is written
 /// into `z` / `lcp_z` (length `x.len() + y.len()`).
 ///
 /// Visible to the rest of the crate so the external-memory path can cascade
@@ -467,11 +468,16 @@ macro_rules! merge_body {
         let mut lim_b_cache: Option<(usize, usize)> = None;
 
         while i_a < len_a && i_b < len_b {
-            if i_a + PREFETCH_DISTANCE < len_a {
-                prefetch_symbol($text, arr_a[i_a + PREFETCH_DISTANCE].to_usize() + m);
-            }
-            if i_b + PREFETCH_DISTANCE < len_b {
-                prefetch_symbol($text, arr_b[i_b + PREFETCH_DISTANCE].to_usize() + m);
+            // Zero-sized symbols have no bytes to fetch. Their logical
+            // length can reach usize::MAX, so adding this pair's prefix
+            // to a different suffix's start could overflow.
+            if std::mem::size_of::<S>() != 0 {
+                if i_a + PREFETCH_DISTANCE < len_a {
+                    prefetch_symbol($text, arr_a[i_a + PREFETCH_DISTANCE].to_usize() + m);
+                }
+                if i_b + PREFETCH_DISTANCE < len_b {
+                    prefetch_symbol($text, arr_b[i_b + PREFETCH_DISTANCE].to_usize() + m);
+                }
             }
 
             let l_a = lcp_a[i_a].to_usize();
@@ -1068,6 +1074,20 @@ mod tests {
     #[should_panic(expected = "index type cannot represent the last suffix position")]
     fn full_sort_rejects_unrepresentable_starts() {
         let _: Vec<u8> = build_in_memory(&[0u8; 257]);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn zero_sized_suffix_lookahead_does_not_overflow() {
+        let text = vec![[0u8; 0]; usize::MAX];
+        let lp = StarConvention {
+            inner: SegmentedText::from_ends(text.len(), vec![text.len() as u64]),
+        };
+        // After emitting zero the opposite run still has a lookahead
+        // position larger than the start used to compute the prefix.
+        let starts: Vec<u32> = (0..2 * (PREFETCH_DISTANCE as u32 + 2)).collect();
+        let got = build_in_memory_for_positions_with(&text, starts.clone(), &lp, &Opts::default());
+        assert_eq!(got, starts);
     }
 
     #[cfg(target_pointer_width = "64")]

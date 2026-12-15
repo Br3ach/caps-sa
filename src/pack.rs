@@ -33,7 +33,8 @@ use rayon::prelude::*;
 /// selected suffix in every active phase-1 task, and it is useful only when
 /// the text is byte-valued, comparisons are unbounded, and the
 /// [`LimitProvider`] declares a representable [`BoundaryRank`]. Ineligible
-/// builds fall back to the ordinary LCP merge-sort without changing output.
+/// builds fall back to the ordinary LCP merge sort. Both paths preserve
+/// comparator order and multiplicity. Equal suffixes may change places.
 #[non_exhaustive]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum PackedPrefixSeedPolicy {

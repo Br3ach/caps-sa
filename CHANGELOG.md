@@ -12,6 +12,12 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 - Use wider working arrays when a generic subset's common prefixes can
   exceed the input index range. Reject an undersized full-text index before
   allocating the suffix array.
+- Reject out-of-range streaming subset starts before emission instead of
+  silently truncating large offsets. This includes `text.len()`, which
+  could previously produce an empty suffix.
+- Avoid overflow when looking ahead during a merge of zero-sized symbols.
+- Avoid overflowing `usize` when selecting the index width and computing
+  sample ranks on 32-bit targets.
 
 ### Added
 

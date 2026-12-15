@@ -44,7 +44,12 @@ pub trait LimitProvider: Sync {
     /// standard generalised-SA / multi-string-SA convention, what a
     /// `Vec<&str>` sort with `&str` ordering produces.
     ///
-    /// Custom impls can override for different boundary conventions.
+    /// For every prefix up to `max_context` symbols long, all suffixes
+    /// sharing that prefix must be contiguous in sorted order.
+    /// For example, consistently place a suffix ending at
+    /// a shared prefix before all continuations or after all continuations.
+    /// Ordering solely by position when the lengths differ can split a
+    /// prefix group and invalidate the merge's common-prefix comparisons.
     /// The motivating example is STAR's `spacer-as-largest` ordering:
     /// the suffix that hits a spacer first is *larger*, equivalently
     /// the longer-`lim` one is smaller, with an ascending-position

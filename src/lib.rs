@@ -48,7 +48,9 @@ pub use sample_sort::{
 ///
 /// Provided for `u32`, `u64`, and `usize`. The type must represent every
 /// requested suffix start. For a full-text build that includes the last
-/// position of the text.
+/// position of the text. Custom indices must satisfy
+/// `Self::from_usize(i.to_usize()) == i` for every supplied start `i`,
+/// because a wide subset sort converts its output back to this type.
 pub trait Index:
     Copy
     + Eq
