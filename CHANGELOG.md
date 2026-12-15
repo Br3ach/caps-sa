@@ -4,8 +4,20 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ## Unreleased
 
+### Fixed
+
+- Preserve suffix order and multiplicity when repeated starts share 2^32
+  symbols. External explicit-position builds at exactly this length use
+  comparison sorting even when packing is requested.
+- Use wider working arrays when a generic subset's common prefixes can
+  exceed the input index range. Reject an undersized full-text index before
+  allocating the suffix array.
+
 ### Added
 
+- `Index::MAX_STORED_LCP` lets custom indices declare the largest prefix
+  length they can store. Existing implementations default to zero, so
+  subset builds may use more memory for `usize` working arrays.
 - Opt-in `PackedPrefixSeedPolicy` for seeding external-memory phase-1 sorts
   with segment-aware fixed-depth `u64` prefix keys. The default is
   `Disabled`; `DenseAlphabetOnly` never allocates a second text-sized buffer,

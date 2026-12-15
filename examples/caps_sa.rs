@@ -5,9 +5,9 @@
 //! caps_sa <input> <output> [--ext-mem] [--subproblem-count N] [--threads N]
 //! ```
 //!
-//! `<input>` is read as a raw byte file. The suffix array is written to
-//! `<output>` as a packed little-endian `u64[]`. Timing of the SA build
-//! (excluding I/O) is printed to stderr.
+//! `<input>` is read as raw bytes. The output contains little-endian positions.
+//! In-memory merge sort writes u32 when all offsets fit and u64 otherwise.
+//! Both streaming modes write u64 and include emission in the build time.
 //!
 //! Build with `cargo build --release --example caps_sa`.
 
@@ -117,9 +117,7 @@ fn main() -> std::io::Result<()> {
     let use_u32 = text.len() <= (u32::MAX as usize) + 1 && !args.ext_mem && !args.in_mem_ss;
     let n_entries: usize;
     let build_elapsed;
-    let write_elapsed;
-
-    if use_u32 {
+    let write_elapsed = if use_u32 {
         let build_start = Instant::now();
         let sa: Vec<u32> = build_in_memory(&text);
         build_elapsed = build_start.elapsed();
@@ -136,7 +134,7 @@ fn main() -> std::io::Result<()> {
             writer.write_all(&buf)?;
         }
         writer.flush()?;
-        write_elapsed = write_start.elapsed();
+        write_start.elapsed()
     } else if args.ext_mem || args.in_mem_ss {
         // Stream the SA straight from caps-sa's emit closure to the
         // output file. Both sample-sort paths share this streaming
@@ -167,7 +165,7 @@ fn main() -> std::io::Result<()> {
             "build: mode={mode_label}(u64,stream) n={n_entries} entries in {:.3}s",
             build_elapsed.as_secs_f64()
         );
-        write_elapsed = std::time::Duration::ZERO;
+        std::time::Duration::ZERO
     } else {
         let _ = args.subproblem_count;
         let build_start = Instant::now();
@@ -186,8 +184,8 @@ fn main() -> std::io::Result<()> {
             writer.write_all(&buf)?;
         }
         writer.flush()?;
-        write_elapsed = write_start.elapsed();
-    }
+        write_start.elapsed()
+    };
 
     eprintln!("write: {:.3}s", write_elapsed.as_secs_f64());
     Ok(())

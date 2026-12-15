@@ -87,13 +87,17 @@ impl Default for Opts {
 /// Build the suffix array of `text` in memory and return it.
 ///
 /// Generic over the symbol type `S` (`Ord + Copy`, e.g. `u8`, `u16`, `u32`)
-/// and the index type `I` (`u32`, `u64`, `usize`). Pick the narrowest `I`
-/// that can hold `text.len()`.
+/// and the index type `I` (`u32`, `u64`, `usize`). The index must represent
+/// every start in `0..text.len()`.
 ///
 /// Produces a *standard lexicographic* suffix array. The "shorter suffix is
 /// smaller when one runs off the end of `text`" tie-break is applied — i.e.
 /// the algorithm behaves as if `text` is followed by an implicit symbol
 /// smaller than all of `S`.
+///
+/// # Panics
+///
+/// Panics if the last suffix position cannot be represented by `I`.
 pub fn build_in_memory<S, I>(text: &[S]) -> Vec<I>
 where
     S: Symbol,
@@ -122,8 +126,19 @@ where
     L: LimitProvider,
 {
     let n = text.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let last = n - 1;
+    assert_eq!(
+        I::from_usize(last).to_usize(),
+        last,
+        "index type cannot represent the last suffix position"
+    );
     let positions: Vec<I> = (0..n).map(I::from_usize).collect();
-    build_in_memory_for_positions_with(text, positions, lp, opts)
+    // Full-text starts are distinct. Their LCPs cannot exceed the last
+    // position, which we already verified fits in I.
+    sort_positions(text, positions, lp, opts.max_context)
 }
 
 /// Sort the caller-supplied `positions` by the lexicographic order of
@@ -140,6 +155,11 @@ where
 /// The suffix at each position is still the slice `text[position..]`;
 /// no positions are dropped from the input. To filter, the caller
 /// constructs `positions` with only the indices they want.
+///
+/// Each position must be in `0..text.len()`. Repeated positions are retained.
+/// On texts longer than 2^32 symbols, a `u32` subset can still have longer
+/// common prefixes than fit in `u32`. The sorter uses `usize` working arrays
+/// if the comparison bound requires them, then returns the original index type.
 pub fn build_in_memory_for_positions<S, I>(text: &[S], positions: Vec<I>) -> Vec<I>
 where
     S: Symbol,
@@ -176,12 +196,31 @@ where
     I: Index,
     L: LimitProvider,
 {
-    let n = positions.len();
-    if n == 0 {
-        return Vec::new();
+    if positions.len() <= 1 {
+        return positions;
     }
 
-    let mut sa: Vec<I> = positions;
+    // Distinct suffixes can match for at most n - 1 symbols. This also
+    // keeps two copies of suffix zero from overflowing at exactly 2^32.
+    // Above that length even distinct u32 starts can share a longer prefix.
+    let cap = opts.max_context.min(text.len().saturating_sub(1));
+    if cap > I::MAX_STORED_LCP {
+        let wide = positions.into_iter().map(I::to_usize).collect();
+        return sort_positions(text, wide, lp, cap)
+            .into_iter()
+            .map(I::from_usize)
+            .collect();
+    }
+    sort_positions(text, positions, lp, cap)
+}
+
+fn sort_positions<S: Symbol, I: Index, L: LimitProvider>(
+    text: &[S],
+    mut sa: Vec<I>,
+    lp: &L,
+    max_ctx: usize,
+) -> Vec<I> {
+    let n = sa.len();
     let mut sa_w: Vec<I> = vec![I::zero(); n];
     let mut lcp_arr: Vec<I> = vec![I::zero(); n];
     let mut lcp_w: Vec<I> = vec![I::zero(); n];
@@ -198,7 +237,7 @@ where
         &mut sa_w,
         &mut lcp_arr,
         &mut lcp_w,
-        opts.max_context,
+        max_ctx,
         dispatch,
     );
 
@@ -985,6 +1024,79 @@ mod tests {
         let sa =
             build_in_memory_for_positions_with(&text, positions.clone(), &lp, &Opts::default());
         assert_segmented_sa_valid(&text, lengths, &positions, &sa);
+    }
+
+    // Index width and common-prefix bounds.
+    use std::num::Wrapping;
+
+    impl Index for Wrapping<u8> {
+        fn from_usize(v: usize) -> Self {
+            Wrapping(u8::try_from(v).unwrap())
+        }
+        fn to_usize(self) -> usize {
+            self.0 as usize
+        }
+        fn zero() -> Self {
+            Wrapping(0)
+        }
+    }
+
+    #[test]
+    fn checked_subset_index_is_never_probed_out_of_range() {
+        let text = [0u8; 257];
+        let starts = vec![Wrapping(0u8), Wrapping(1)];
+        assert_eq!(
+            build_in_memory_for_positions(&text, starts),
+            [Wrapping(1), Wrapping(0)]
+        );
+    }
+
+    #[test]
+    fn wide_prefix_sort_honors_the_requested_context() {
+        let mut text = [0u8; 257];
+        text[256] = 1;
+        let starts = vec![0u8, 1];
+        assert_eq!(build_in_memory_for_positions(&text, starts.clone()), [0, 1]);
+        let capped = Opts { max_context: 255 };
+        assert_eq!(
+            build_in_memory_for_positions_with_opts(&text, starts, &capped),
+            [1, 0]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "index type cannot represent the last suffix position")]
+    fn full_sort_rejects_unrepresentable_starts() {
+        let _: Vec<u8> = build_in_memory(&[0u8; 257]);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn narrow_positions_can_have_wide_common_prefixes() {
+        let n = (1usize << 32) + 1;
+        let text = vec![[0u8; 0]; n];
+        let lp = StarConvention {
+            inner: SegmentedText::from_ends(n, vec![n as u64]),
+        };
+        for max_context in [u32::MAX as usize, n - 1, usize::MAX] {
+            let opts = Opts { max_context };
+            for input in [vec![2u32, 0, 1], vec![2, 1, 1], vec![1, 0, 0]] {
+                let mut expected = input.clone();
+                expected.sort_unstable();
+                assert_eq!(
+                    build_in_memory_for_positions_with(&text, input, &lp, &opts),
+                    expected
+                );
+            }
+        }
+
+        // Equal segmented suffixes should retain the same tie order as
+        // the ordinary wide merge, even when the input offsets are narrow.
+        let segments = SegmentedText::from_ends(n, vec![1, 2, n as u64]);
+        let opts = Opts::default();
+        let narrow = build_in_memory_for_positions_with(&text, vec![0u32, 1], &segments, &opts);
+        let wide = build_in_memory_for_positions_with(&text, vec![0u64, 1], &segments, &opts);
+        assert!(narrow.into_iter().map(u64::from).eq(wide));
     }
 
     // ---- STAR-convention boundary_order tests ----
