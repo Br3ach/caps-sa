@@ -4,6 +4,10 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ## Unreleased
 
+### Fixed
+
+- Reject an undersized full-text index before allocating the suffix array.
+
 ### Added
 
 - Opt-in `PackedPrefixSeedPolicy` for seeding external-memory phase-1 sorts

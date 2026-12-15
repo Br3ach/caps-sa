@@ -61,10 +61,7 @@ pub trait Index:
     /// Convert from `usize`.
     ///
     /// Current primitive implementations use Rust's `as` casts and
-    /// therefore truncate if the value does not fit. Public constructors
-    /// dispatch to an index width large enough for their generated
-    /// positions; callers that invoke generic internals directly must
-    /// choose an `I` that can represent every position they pass.
+    /// therefore truncate if the value does not fit.
     fn from_usize(v: usize) -> Self;
     /// Convert to `usize`. Lossless for `u32`/`u64`/`usize` on 64-bit targets.
     fn to_usize(self) -> usize;
@@ -94,3 +91,7 @@ macro_rules! impl_index {
 impl_index!(u32);
 impl_index!(u64);
 impl_index!(usize);
+
+// Exercise the width boundary in tests without allocating a multi-GiB text.
+#[cfg(test)]
+impl_index!(u8);

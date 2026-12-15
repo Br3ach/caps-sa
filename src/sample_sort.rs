@@ -87,13 +87,17 @@ impl Default for Opts {
 /// Build the suffix array of `text` in memory and return it.
 ///
 /// Generic over the symbol type `S` (`Ord + Copy`, e.g. `u8`, `u16`, `u32`)
-/// and the index type `I` (`u32`, `u64`, `usize`). Pick the narrowest `I`
-/// that can hold `text.len()`.
+/// and the index type `I` (`u32`, `u64`, `usize`). The index must represent
+/// every start in `0..text.len()`.
 ///
 /// Produces a *standard lexicographic* suffix array. The "shorter suffix is
 /// smaller when one runs off the end of `text`" tie-break is applied — i.e.
 /// the algorithm behaves as if `text` is followed by an implicit symbol
 /// smaller than all of `S`.
+///
+/// # Panics
+///
+/// Panics if the last suffix position cannot be represented by `I`.
 pub fn build_in_memory<S, I>(text: &[S]) -> Vec<I>
 where
     S: Symbol,
@@ -103,6 +107,10 @@ where
 }
 
 /// Variant of [`build_in_memory`] that accepts tuning options.
+///
+/// # Panics
+///
+/// Panics if the last suffix position cannot be represented by `I`.
 pub fn build_in_memory_with_opts<S, I>(text: &[S], opts: &Opts) -> Vec<I>
 where
     S: Symbol,
@@ -115,6 +123,10 @@ where
 /// With [`PlainText`] this is identical to [`build_in_memory`]; with
 /// [`SegmentedText`][crate::limits::SegmentedText] the LCP scans stop
 /// at segment boundaries.
+///
+/// # Panics
+///
+/// Panics if the last suffix position cannot be represented by `I`.
 pub fn build_in_memory_with<S, I, L>(text: &[S], lp: &L, opts: &Opts) -> Vec<I>
 where
     S: Symbol,
@@ -122,6 +134,15 @@ where
     L: LimitProvider,
 {
     let n = text.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let last = n - 1;
+    assert_eq!(
+        I::from_usize(last).to_usize(),
+        last,
+        "index type cannot represent the last suffix position"
+    );
     let positions: Vec<I> = (0..n).map(I::from_usize).collect();
     build_in_memory_for_positions_with(text, positions, lp, opts)
 }
@@ -792,6 +813,18 @@ mod tests {
     fn empty_text() {
         let sa: Vec<u32> = build_in_memory::<u8, u32>(&[]);
         assert!(sa.is_empty());
+    }
+
+    #[test]
+    fn full_sort_accepts_the_last_representable_start() {
+        let sa: Vec<u8> = build_in_memory(&[0u8; 256]);
+        assert!(sa.into_iter().eq((0..=u8::MAX).rev()));
+    }
+
+    #[test]
+    #[should_panic(expected = "index type cannot represent the last suffix position")]
+    fn full_sort_rejects_unrepresentable_starts() {
+        let _: Vec<u8> = build_in_memory(&[0u8; 257]);
     }
 
     #[test]
