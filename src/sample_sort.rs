@@ -1076,7 +1076,6 @@ mod tests {
         let _: Vec<u8> = build_in_memory(&[0u8; 257]);
     }
 
-    #[cfg(target_pointer_width = "64")]
     #[test]
     fn zero_sized_suffix_lookahead_does_not_overflow() {
         let text = vec![[0u8; 0]; usize::MAX];

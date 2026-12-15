@@ -38,11 +38,10 @@ pub trait LimitProvider: Sync {
     /// `text.len() - p`.
     fn lim_at(&self, p: usize) -> usize;
 
-    /// Order to resolve when one or both suffixes hit their boundary
-    /// before any byte of their shared prefix differs. The default
-    /// is `lim_a.cmp(&lim_b)` — "shorter-suffix-is-smaller", the
-    /// standard generalised-SA / multi-string-SA convention, what a
-    /// `Vec<&str>` sort with `&str` ordering produces.
+    /// Resolve a tie when the suffixes match up to a logical end or the
+    /// comparison cap. `lim_a` and `lim_b` are the original logical lengths,
+    /// even if the cap was reached first. The default `lim_a.cmp(&lim_b)`
+    /// places the shorter suffix first.
     ///
     /// For every prefix up to `max_context` symbols long, all suffixes
     /// sharing that prefix must be contiguous in sorted order.
@@ -165,10 +164,9 @@ impl LimitProvider for PlainText {
 /// boundary. Large collections automatically add a compact coarse directory,
 /// reducing the binary search to the boundaries inside one position block.
 ///
-/// Base storage is `8 × n_segments` bytes for the cumulative ends. For at
-/// least 256 segments, the optional `u32` directory adds at most 8 MiB and at
-/// most another `8 × n_segments` bytes. This remains much smaller than a
-/// per-symbol boundary bitmap or a widened text alphabet at genome scale.
+/// The cumulative ends use eight bytes per entry. For at least 256 segments,
+/// the optional directory stores a `u32` per block and one final entry.
+/// Its entries take at most `8 × n_segments + 4` bytes and less than 8 MiB.
 ///
 /// Lookup is `O(log n_segments)` in the fallback and `O(log b)` with the
 /// directory, where `b` is the number of boundaries in one coarse block. The
@@ -183,11 +181,11 @@ impl LimitProvider for PlainText {
 ///   STAR's `chr_start[]` table.
 ///
 /// Both constructors require the segments to cover the whole text
-/// (`sum(lengths) == text_len`, or `ends.last() == Some(text_len)`).
+/// and accept an empty table only for empty text.
 #[derive(Clone, Debug)]
 pub struct SegmentedText {
     n: usize,
-    /// Sorted, strictly-increasing cumulative end positions. After
+    /// Nondecreasing cumulative end positions. After
     /// segment 0 of length 100 ends at index 100, `ends[0] = 100`.
     /// After segment 1 of length 50 (positions 100..150),
     /// `ends[1] = 150`. The last entry equals the total text length.
@@ -207,8 +205,7 @@ impl BoundaryDirectory {
     /// Small segment collections already fit comfortably in cache and do not
     /// repay an extra directory lookup. Large collections get at most two
     /// million coarse blocks and roughly two blocks per end when text length
-    /// permits it. The directory therefore occupies at most 8 MiB and at most
-    /// eight additional bytes per segment.
+    /// permits it. One extra entry marks the end of the last block.
     const MIN_ENDS: usize = 256;
     const MAX_BLOCKS: usize = 2_000_000;
 
@@ -242,6 +239,7 @@ impl BoundaryDirectory {
 
 impl SegmentedText {
     /// Build from per-segment lengths. The sum must equal `text_len`.
+    /// Empty segments count toward [`Self::n_segments`] but contain no starts.
     pub fn from_lengths(text_len: usize, lengths: &[usize]) -> Self {
         let mut ends = Vec::with_capacity(lengths.len());
         let mut cum: u64 = 0;
@@ -264,7 +262,7 @@ impl SegmentedText {
     }
 
     /// Build from sorted, strictly-increasing cumulative end positions.
-    /// `ends.last()` must equal `text_len`.
+    /// The last end must equal `text_len`. An empty table requires empty text.
     pub fn from_ends(text_len: usize, ends: Vec<u64>) -> Self {
         assert!(
             ends.windows(2).all(|w| w[0] < w[1]),
@@ -300,9 +298,10 @@ impl SegmentedText {
         self.ends.len()
     }
 
-    /// Cumulative end positions, sorted, strictly increasing.
-    /// `ends()[i]` is the position one past the last symbol of
-    /// segment `i`.
+    /// Nondecreasing exclusive ends, one per segment.
+    /// Empty segments in [`Self::from_lengths`] can produce duplicate ends.
+    /// Use the original lengths to preserve them since [`Self::from_ends`]
+    /// requires strictly increasing ends.
     #[inline]
     pub fn ends(&self) -> &[u64] {
         &self.ends
@@ -360,6 +359,19 @@ mod tests {
         let lp = SegmentedText::from_lengths(15, &[3, 5, 7]);
         assert_eq!(lp.n_segments(), 3);
         assert_eq!(lp.ends(), &[3, 8, 15]);
+    }
+
+    #[test]
+    fn empty_segments_preserve_counts_and_skip_empty_boundaries() {
+        for repeats in [1, BoundaryDirectory::MIN_ENDS] {
+            let lengths = [1, 0, 1].repeat(repeats);
+            let lp = SegmentedText::from_lengths(2 * repeats, &lengths);
+            assert_eq!(lp.n_segments(), lengths.len());
+            assert_eq!(&lp.ends()[..3], &[1, 1, 2]);
+            for p in 0..lp.text_len() {
+                assert_eq!(lp.lim_at(p), 1);
+            }
+        }
     }
 
     #[test]

@@ -158,10 +158,10 @@ The external-memory path wraps that kernel in a sample-sort:
    cascade 2-way LCP-enhanced merges over its sub-subarrays, emit the
    resulting sorted positions via the caller-supplied closure.
 
-With balanced partitions, peak RAM is approximately `O(text + n/p)`
-per worker. Each partition is loaded in full for merging. Highly skewed
-inputs, including many equal suffixes, can put all selected positions
-in one partition and require `O(n)` merge memory.
+With `n` selected positions and `p` balanced partitions, each merge handles
+about `n/p` records. Several partitions can be in memory at once, and
+equal suffixes can put all `n` records in one partition. Budget for the
+text, working buffers and any explicit `Vec<u64>` of starts as well.
 
 ## Performance — short version
 

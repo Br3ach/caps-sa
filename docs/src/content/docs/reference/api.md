@@ -26,7 +26,7 @@ where S: Symbol, I: Index;
 
 ## Streaming builders
 
-Emit each SA position (as `u64`, in lex order) through a closure instead of allocating the whole array. Both the external-memory and in-memory sample-sort paths share this shape.
+Both sample-sort paths pass each SA position to a closure as a `u64` in lexicographic order. The caller can consume the results without collecting them.
 
 ```rust
 pub fn build_ext_mem<S, F>(text: &[S], opts: &ExtMemOpts, emit: F) -> io::Result<()>
@@ -41,8 +41,8 @@ pub fn build_in_memory_sample_sort<S, F>(text: &[S], opts: &ExtMemOpts, emit: F)
 where S: Symbol, F: FnMut(u64) -> io::Result<()>;
 ```
 
-- **`build_ext_mem`** — disk-spilling sample-sort. With balanced partitions, peak RAM is approximately `O(text + n/p)`. A skewed partition can require `O(n)` merge memory. The default for genome-scale inputs.
-- **`build_ext_mem_for_positions`** sorts only the supplied positions. Both streaming subset builders retain duplicates and require starts in `0..text.len()`. An out-of-range start is detected before emission and returns `InvalidInput`. An earlier I/O failure can be reported first.
+- **`build_ext_mem`** spills buckets to disk. A balanced merge handles about `n/p` records. Several partitions can be resident at once, and one skewed partition can hold all `n` records. See [external memory](/caps-sa/concepts/algorithm/#3-external-memory).
+- **`build_ext_mem_for_positions`** sorts only the supplied positions. Both streaming subset builders retain the input `Vec<u64>` through emission, preserve duplicates and require starts in `0..text.len()`. An out-of-range start is detected before emission and returns `InvalidInput`. An earlier I/O failure can be reported first.
 - **`build_in_memory_sample_sort`** — identical streaming interface with RAM-only buckets.
 
 Each has a `_with` variant taking a [`LimitProvider`](#segmented-texts), and a `try_*` variant whose closure returns your own error type `E` (yielding `Result<(), BuildError<E>>`) instead of `io::Error`. For example: `build_ext_mem_with`, `try_build_ext_mem`, `build_ext_mem_for_filter`.
@@ -232,12 +232,18 @@ let seg = SegmentedText::from_ends(text.len(), vec![100, 150, 370]);
 build_ext_mem_with(text, &seg, &opts, |sa_pos| { Ok(()) })?;
 ```
 
+The lengths constructor counts empty segments. Their cumulative ends can
+repeat, while `from_ends` requires strictly increasing ends. Keep the original
+lengths to reconstruct a table that contains repeated ends.
+
 For large segment collections, `SegmentedText` automatically builds a bounded
 coarse directory so each lookup searches only a local range of cumulative
 ends. `PlainText` (the default `LimitProvider`) imposes no boundaries and
 monomorphizes to the same code as the un-segmented path, so there is no cost
 when you don't need segments.
 
+The builder calls `boundary_order` when suffixes match up to a segment end
+or the comparison cap. It passes their full logical lengths in both cases.
 For every prefix up to `max_context` symbols long, a custom boundary
 order must keep all suffixes sharing that prefix together.
 For example, place an ending suffix consistently before all continuations
@@ -249,3 +255,5 @@ Streaming builders return `std::io::Result<()>`. Their `try_*` variants
 return `Result<(), BuildError<E>>`, preserving your callback's error
 type `E` in `BuildError::Emit`. An out-of-range subset start produces an
 `InvalidInput` I/O error, wrapped in `BuildError::Io` for `try_*` calls.
+With ordered emission, a bucket I/O error takes precedence if a callback
+also fails. Check the final flush separately when buffering output.

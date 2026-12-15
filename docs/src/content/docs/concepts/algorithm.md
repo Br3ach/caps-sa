@@ -21,11 +21,13 @@ For inputs too large for a single merge-sort pass, caps-sa wraps the kernel in a
 2. **Sort + distribute.** Split positions into `p` subarrays. Sort each in an outer Rayon task, binary-search its pivot splits, and write each sorted slice directly to its final partition bucket. Eligible byte texts may opt into a segment-bounded packed-prefix seed: keys decide short prefixes, while equal-key groups retain the complete LCP merge-sort.
 3. **Per-partition merge.** Load each partition's bucket, cascade 2-way LCP-enhanced merges over its sub-slices, and emit the resulting sorted positions through the caller's closure.
 
-Because the partitions are globally ordered, emitting them in turn yields the full SA in lexicographic order, and **peak RAM stays bounded at `~O(text + n/p)` per worker** regardless of input size.
+Emitting the partitions in order yields the full SA in lexicographic order.
 
 ## 3. External memory
 
-The external-memory path (`build_ext_mem`) is the default for production-scale genomes. Final partition buckets are **disk-spilling**. Positions are read back partition-by-partition only when that partition is merged, then streamed straight out—the suffix array is **never fully materialised in memory**.
+The external-memory path (`build_ext_mem`) spills partition buckets to disk. Each merge loads one partition into memory. For `n` selected positions and `p` balanced partitions, that is about `n/p` records per merge. Equal suffixes can put all `n` records in one partition.
+
+Several merges can run at once. Completed partitions can also wait in memory for earlier ones to be emitted. With few partitions, even a balanced build can hold all results at once. When sizing a build, include the text, the position source, bucket metadata and the working buffers for each phase. The explicit subset builders retain the input `Vec<u64>` through emission, including duplicates. The filter builder uses a bitmap and a rank index instead.
 
 The bucket pool collapses the `p` logical partition buckets onto a small set of physical temp files (one per worker by default) to keep kernel-level write contention bounded. Tuning knobs—subproblem count, working directory, physical file count, packed-prefix seed, and LCP memoization policy—are on [`ExtMemOpts`](/caps-sa/reference/api/#extmemopts).
 

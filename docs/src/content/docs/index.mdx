@@ -88,7 +88,7 @@ export const installCode = `<span class="comment"># Library · add to your crate
       <div class="n">04</div>
       <div>
         <h3>Streaming output</h3>
-        <p>The external-memory path emits SA positions in lex order through a caller closure. Balanced partitions use roughly <code>{'O(text + n/p)'}</code> peak RAM. A skewed partition can require <code>O(n)</code> merge memory.</p>
+        <p>The external-memory path spills buckets to disk and emits sorted positions through a callback. Several partitions can be in memory at once, and a single partition can hold all positions.</p>
       </div>
     </div>
     <div class="capssa-feat">

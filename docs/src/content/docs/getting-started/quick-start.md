@@ -21,19 +21,20 @@ The result is a *standard* lexicographic suffix array with the "shorter suffix s
 
 ## Library: external-memory, streaming
 
-For large inputs, stream the SA out of the disk-spilling sample-sort so it is never fully materialised in RAM. You receive each position, in lex order, through a closure:
+For large inputs, the external-memory builder spills buckets to disk and passes each position to a closure in lexicographic order. [Partition sizes and concurrency](/caps-sa/concepts/algorithm/#3-external-memory) affect peak RAM.
 
 ```rust
 use caps_sa::{ExtMemOpts, build_ext_mem};
+use std::io::Write;
 
 let text = std::fs::read("genome.bin")?;
 let opts = ExtMemOpts::default();
 
 let mut out = std::io::BufWriter::new(std::fs::File::create("sa.bin")?);
 build_ext_mem(&text, &opts, |sa_pos| {
-    use std::io::Write;
     out.write_all(&sa_pos.to_le_bytes())   // u64, little-endian
 })?;
+out.flush()?;
 ```
 
 ### Optional: seed phase 1 from packed prefixes

@@ -16,9 +16,10 @@
 //! 4. **Stream output.** Iterate partitions in order and emit each
 //!    position via the caller's closure.
 //!
-//! Peak RAM includes the text, per-worker phase-1 scratch and the largest
-//! partition's merge buffers. Equal suffixes can put every selected position
-//! in one partition, requiring `O(n)` merge memory.
+//! Budget for the text, position source and phase-specific working buffers.
+//! Multiple partitions can be in memory at once, including completed merges
+//! waiting for emission. Equal suffixes can put all `n` records in one
+//! partition. Explicit subset builders retain the input vector throughout.
 
 use std::cmp::Ordering;
 use std::io;
