@@ -11,14 +11,14 @@
 //!    pivots, and write each sorted slice directly to its final partition
 //!    bucket. The complete intermediate subarray spill is avoided.
 //! 3. **Per-partition merge.** Load each partition's bucket into RAM
-//!    (≈ `n / p` records); cascade 2-way LCP-enhanced merges across the
+//!    (≈ `n / p` records when balanced); cascade 2-way LCP-enhanced merges across the
 //!    `p` sub-subarrays to produce that partition's globally-sorted slice.
 //! 4. **Stream output.** Iterate partitions in order and emit each
 //!    position via the caller's closure.
 //!
-//! Peak RAM is the text plus bounded per-worker phase-1 scratch and in-flight
-//! `O(n / p)` partition merge buffers. The full suffix array is never
-//! materialized in RAM.
+//! Peak RAM includes the text, per-worker phase-1 scratch and the largest
+//! partition's merge buffers. Equal suffixes can put every selected position
+//! in one partition, requiring `O(n)` merge memory.
 
 use std::cmp::Ordering;
 use std::io;
@@ -276,8 +276,9 @@ fn into_io_result(result: Result<(), BuildError<io::Error>>) -> io::Result<()> {
     }
 }
 
-/// Build the suffix array of `text` with bounded RAM, streaming each
-/// output position to `emit` in lexicographic order.
+/// Build the suffix array of `text` with disk-backed buckets, streaming
+/// each output position to `emit` in lexicographic order. The largest
+/// partition is loaded in full and can contain every selected position.
 ///
 /// Returns an [`io::Error`] if temp-file I/O fails. The callback may also
 /// return an error to abort construction; partial work is discarded and
@@ -373,8 +374,8 @@ where
 /// spacer-suffix work disappears.
 ///
 /// Starts may be unsorted or repeated. Each must lie in `0..text.len()`.
-/// An out-of-range start returns [`io::ErrorKind::InvalidInput`] before
-/// any positions are emitted.
+/// An out-of-range start is detected before emission and returns
+/// [`io::ErrorKind::InvalidInput`]. An earlier I/O failure may be reported first.
 pub fn build_ext_mem_for_positions<S, F>(
     text: &[S],
     positions: Vec<u64>,
@@ -951,6 +952,12 @@ struct FilteredSource {
     cumsum: Vec<u64>,
 }
 
+// The final word may end at usize::MAX. Subtract its known valid base
+// instead of rounding that end up to a multiple of 64.
+fn filtered_word_bits(text_len: usize, word_idx: usize) -> usize {
+    (text_len - word_idx * 64).min(64)
+}
+
 impl FilteredSource {
     /// Build a [`FilteredSource`] by walking the predicate once over
     /// `0..text_len` to fill the bitmap, then accumulating per-block
@@ -974,7 +981,7 @@ impl FilteredSource {
             .map(|w| {
                 let mut word: u64 = 0;
                 let base = (w as u64) * 64;
-                let limit = ((w + 1) * 64).min(text_len) - w * 64;
+                let limit = filtered_word_bits(text_len, w);
                 for b in 0..limit {
                     if keep(base + b as u64) {
                         word |= 1u64 << b;
@@ -1201,6 +1208,13 @@ fn effective_subproblem_count(n: usize, requested: usize) -> usize {
     raw.clamp(1, n)
 }
 
+// Both phase-1 paths use the same bounds. The last rounded-up endpoint can
+// exceed usize::MAX even though every position in 0..n is representable.
+fn chunk_bounds(n: usize, chunk_size: usize, i: usize) -> (usize, usize) {
+    let start = i.saturating_mul(chunk_size).min(n);
+    (start, start.saturating_add(chunk_size).min(n))
+}
+
 /// Phase 1: sort each subarray in parallel, sample from it, and spill
 /// `(position, lcp)` records to its own [`ExtMemBucket`].
 ///
@@ -1237,8 +1251,7 @@ where
     let per_subarray: Vec<(B, Vec<I>)> = (0..p)
         .into_par_iter()
         .map(|i| {
-            let start = (i * chunk_size).min(n);
-            let end = ((i + 1) * chunk_size).min(n);
+            let (start, end) = chunk_bounds(n, chunk_size, i);
             let len = end - start;
 
             let mut bucket = mk_bucket(i);
@@ -1588,8 +1601,7 @@ where
     }
 
     (0..p).into_par_iter().try_for_each(|i| -> io::Result<()> {
-        let start = (i * chunk_size).min(n);
-        let end = ((i + 1) * chunk_size).min(n);
+        let (start, end) = chunk_bounds(n, chunk_size, i);
         let len = end - start;
         if len == 0 {
             return Ok(());
@@ -2781,6 +2793,23 @@ mod tests {
         assert_eq!(sample_rank(n, p - 1, p), 548_797);
         // Force overflow in the intermediate product on every target.
         assert_eq!(sample_rank(usize::MAX, 2, 3), usize::MAX / 3 * 2);
+    }
+
+    #[test]
+    fn last_filter_word_and_phase1_chunk_stay_in_range() {
+        let n = usize::MAX;
+        let last_word = n / 64;
+        assert_eq!(filtered_word_bits(n, last_word), n % 64);
+        assert_eq!(filtered_word_bits(n, last_word - 1), 64);
+
+        for p in [2, 8192] {
+            let size = n.div_ceil(p);
+            assert_eq!(chunk_bounds(n, size, 0), (0, size));
+            let (start, end) = chunk_bounds(n, size, p - 1);
+            assert!(start < n);
+            assert_eq!(end, n);
+            assert_eq!(chunk_bounds(n, size, p), (n, n));
+        }
     }
 
     #[test]

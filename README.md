@@ -59,8 +59,9 @@ let sa: Vec<u32> = build_in_memory(text);
 // index type is generic — pick `u32`, `u64`, or `usize` for your input.
 ```
 
-For large inputs, stream the SA from disk-spilling buckets so the
-output is never fully materialised in RAM:
+For large inputs, stream the SA from disk-spilling buckets. Memory
+depends on the largest partition, which can contain all selected positions
+when many suffixes compare equal:
 
 ```rust
 use caps_sa::{ExtMemOpts, build_ext_mem};
@@ -157,9 +158,10 @@ The external-memory path wraps that kernel in a sample-sort:
    cascade 2-way LCP-enhanced merges over its sub-subarrays, emit the
    resulting sorted positions via the caller-supplied closure.
 
-Peak RAM is bounded at `~O(text + n/p)` per worker regardless of
-input size; the SA is never fully materialised — partitions are
-streamed out in lex order.
+With balanced partitions, peak RAM is approximately `O(text + n/p)`
+per worker. Each partition is loaded in full for merging. Highly skewed
+inputs, including many equal suffixes, can put all selected positions
+in one partition and require `O(n)` merge memory.
 
 ## Performance — short version
 

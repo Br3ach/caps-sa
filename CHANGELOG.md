@@ -6,6 +6,9 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ### Fixed
 
+- Prevent overflow when computing filter word and phase-1 chunk bounds near
+  the largest logical text length. Reject segment totals that overflow or
+  exceed the text length without narrowing them.
 - Preserve suffix order and multiplicity when repeated starts share 2^32
   symbols. External explicit-position builds at exactly this length use
   comparison sorting even when packing is requested.

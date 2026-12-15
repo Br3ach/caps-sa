@@ -246,11 +246,13 @@ impl SegmentedText {
         let mut ends = Vec::with_capacity(lengths.len());
         let mut cum: u64 = 0;
         for &len in lengths {
-            cum += len as u64;
+            cum = cum
+                .checked_add(len as u64)
+                .expect("SegmentedText::from_lengths: segment lengths overflow u64");
             ends.push(cum);
         }
         assert_eq!(
-            cum as usize, text_len,
+            cum, text_len as u64,
             "SegmentedText::from_lengths: per-segment lengths sum to {cum} but text_len is {text_len}",
         );
         let directory = BoundaryDirectory::build(text_len, &ends);
@@ -270,7 +272,7 @@ impl SegmentedText {
         );
         match ends.last() {
             Some(&last) => assert_eq!(
-                last as usize, text_len,
+                last, text_len as u64,
                 "SegmentedText::from_ends: last end ({last}) != text_len ({text_len})",
             ),
             None => assert_eq!(
@@ -424,5 +426,19 @@ mod tests {
         for p in 0..=15 {
             assert_eq!(a.lim_at(p), b.lim_at(p), "p={p}");
         }
+    }
+
+    #[test]
+    fn segmented_rejects_wrapped_or_oversized_coverage() {
+        assert!(
+            std::panic::catch_unwind(|| { SegmentedText::from_lengths(2, &[usize::MAX, 3]) })
+                .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                SegmentedText::from_ends(2, vec![1u64 << 32, (1u64 << 32) + 2])
+            })
+            .is_err()
+        );
     }
 }

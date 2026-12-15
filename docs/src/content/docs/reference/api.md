@@ -41,8 +41,8 @@ pub fn build_in_memory_sample_sort<S, F>(text: &[S], opts: &ExtMemOpts, emit: F)
 where S: Symbol, F: FnMut(u64) -> io::Result<()>;
 ```
 
-- **`build_ext_mem`** — disk-spilling sample-sort; peak RAM `~O(text + n/p)`. The default for genome-scale inputs.
-- **`build_ext_mem_for_positions`** sorts only the supplied positions. Both streaming subset builders retain duplicates and require starts in `0..text.len()`. An out-of-range start causes an `InvalidInput` error before emission.
+- **`build_ext_mem`** — disk-spilling sample-sort. With balanced partitions, peak RAM is approximately `O(text + n/p)`. A skewed partition can require `O(n)` merge memory. The default for genome-scale inputs.
+- **`build_ext_mem_for_positions`** sorts only the supplied positions. Both streaming subset builders retain duplicates and require starts in `0..text.len()`. An out-of-range start is detected before emission and returns `InvalidInput`. An earlier I/O failure can be reported first.
 - **`build_in_memory_sample_sort`** — identical streaming interface with RAM-only buckets.
 
 Each has a `_with` variant taking a [`LimitProvider`](#segmented-texts), and a `try_*` variant whose closure returns your own error type `E` (yielding `Result<(), BuildError<E>>`) instead of `io::Error`. For example: `build_ext_mem_with`, `try_build_ext_mem`, `build_ext_mem_for_filter`.
