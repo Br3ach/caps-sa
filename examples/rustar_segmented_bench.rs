@@ -184,13 +184,9 @@ fn parse_args() -> Args {
 
 fn read_ends(path: &Path) -> Vec<u64> {
     let raw = fs::read(path).expect("read ends.u64");
-    assert!(
-        raw.len().is_multiple_of(8),
-        "ends.u64 is not a whole u64 array"
-    );
-    raw.chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-        .collect()
+    let (ends, tail) = raw.as_chunks::<8>();
+    assert!(tail.is_empty(), "ends.u64 is not a whole u64 array");
+    ends.iter().copied().map(u64::from_le_bytes).collect()
 }
 
 fn main() {
