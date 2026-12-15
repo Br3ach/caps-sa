@@ -6,6 +6,8 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ### Fixed
 
+- Cap the temporary file pool at the number of partitions so larger
+  requests cannot open extra files.
 - Prevent overflow when computing filter word and phase-1 chunk bounds near
   the largest logical text length. Reject segment totals that overflow or
   exceed the text length without narrowing them.

@@ -105,7 +105,7 @@ On that historical GRCh38 input (32 threads, AMD EPYC 9575F), caps-sa was
 
 Suffix comparison is the hot loop, and its cost is dominated by computing the longest common prefix of two suffixes. caps-sa selects one SIMD LCP backend per build — **AVX-512BW hybrid → AVX2 → NEON → scalar** — and threads it through the merge as a function pointer, so there is no per-comparison feature-detection overhead.
 
-A single byte-level SIMD compare serves every symbol width through a byte-view dispatch. On a Zen 5 host, a 1 M-symbol long-LCP microbenchmark drops from **~200 ms scalar to 4–29 ms SIMD**:
+For nonzero symbol widths, the LCP kernel can compare bytes with SIMD. On a Zen 5 host, a one-million-symbol benchmark with long common prefixes took about 200 ms with scalar code and 4 to 29 ms with SIMD.
 
 | Symbol width | Speedup vs scalar |
 | --- | --- |
@@ -117,12 +117,9 @@ A single byte-level SIMD compare serves every symbol width through a byte-view d
 ## Tuning notes
 
 - **`subproblem_count`** (`p`) auto-targets about 65,536 selected positions per subarray, capped at 8,192 subarrays and the number of selected positions. More subproblems can reduce merge sizes for balanced inputs at the cost of more bucket bookkeeping.
-- **`physical_file_count`** defaults to one temp file per worker. Raise it to reduce kernel write contention on fast local disks; lower it on networked filesystems with high metadata cost (or set `CAPS_SA_N_PHYS`).
+- **`physical_file_count`** defaults to one temporary file per worker, capped at the partition count. Fewer files can reduce metadata overhead on network filesystems.
 - **`work_dir`** should point at the fastest local scratch available for the external-memory path.
-- **`SegmentedText`** automatically adds a bounded coarse boundary directory
-  for at least 256 segments. There is no tuning knob; the measured layout is
-  capped at 8 MiB and avoids global boundary searches on generalized SAs with
-  hundreds of thousands of short strings.
+- **`SegmentedText`** uses a coarse lookup directory for nonempty texts with 256 through `u32::MAX` segments. Its entries occupy less than 8 MiB. Other inputs use a binary search across the segment ends.
 - **Geometric LCP memoization** is disabled by default. Enable
   `LcpMemoizationPolicy::geometric()` only after an A/B shows enough reused
   long contexts to repay table lookups; retain the measured thresholds unless

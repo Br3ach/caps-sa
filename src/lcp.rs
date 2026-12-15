@@ -21,13 +21,10 @@
 //! (`a == b` iff their byte representations are equal) — i.e. no padding,
 //! no invalid bit patterns. Blanket impls are provided for every stdlib
 //! integer type and for fixed-size arrays of `Symbol`s, so `u8`, `u16`,
-//! `u32`, `u64`, `[u8; 3]` (24-bit), … all work out of the box. The LCP
-//! function casts `&[S]` to a byte view, runs a single byte-level SIMD
-//! compare (AVX-512BW hybrid → AVX2 → NEON → scalar), then divides the
-//! byte-LCP by `size_of::<S>()` to get the symbol-LCP. Endianness is
-//! irrelevant because the byte-compare resolves equality only; symbol
-//! ordering is recovered by the caller's `text[lcp].cmp(&text[lcp + 1])`
-//! using `S`'s native `Ord`.
+//! `u32`, `u64`, `[u8; 3]` (24-bit), … all work out of the box. For
+//! nonzero widths, the kernel divides the matching byte count by the
+//! symbol size. The caller compares the first unequal symbols using
+//! their native `Ord`. Zero-sized symbols need only a length comparison.
 
 use std::cmp::Ordering;
 
@@ -84,10 +81,8 @@ unsafe impl<T: Symbol, const N: usize> Symbol for [T; N] {}
 /// `LcpDispatch` is `Copy`, `Send`, and `Sync` (a function pointer is
 /// all three), so it threads freely through `rayon` boundaries.
 ///
-/// The same byte-level function backs every symbol width: the
-/// [`Self::lcp`] method casts `&[S]` to a byte view, calls the function
-/// with byte-scale offsets, and divides the result by `size_of::<S>()`
-/// to recover the symbol-level LCP.
+/// [`Self::lcp`] uses this byte-level function for nonzero symbol widths.
+/// Zero-sized symbols bypass it.
 #[derive(Copy, Clone)]
 pub struct LcpDispatch {
     lcp_bytes_fn: LcpBytesFn,

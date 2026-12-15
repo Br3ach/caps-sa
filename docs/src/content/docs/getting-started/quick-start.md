@@ -84,18 +84,26 @@ seed was also enabled, with identical output.
 
 ## Library: sort only a subset
 
-When many positions should be excluded from the sort (e.g. `N`s or inter-sequence spacers in a genome), hand only the positions you want sorted to a `*_for_positions` entry point. The others never enter the sort:
+A subset limits which suffixes can **start** at a position. It does not stop
+comparisons at omitted positions. To keep comparisons within each sequence,
+use `build_ext_mem_for_positions_with` and a `SegmentedText` provider.
+
+This example uses numeric codes 0 through 3 for A, C, G and T, and 4 for N.
+For ASCII sequence bytes, match the letters directly.
 
 ```rust
-use caps_sa::build_ext_mem_for_positions;
+use caps_sa::{ExtMemOpts, build_ext_mem_for_positions};
 
-let positions: Vec<u64> =
-    (0..text.len() as u64).filter(|&p| text[p as usize] < 4).collect();
-
-build_ext_mem_for_positions(&text, positions, &opts, |sa_pos| {
-    // sa_pos ranges only over the positions you passed in
+let text = [3u8, 4, 0, 2, 1]; // T N A G C
+let positions: Vec<u64> = (0..text.len() as u64)
+    .filter(|&p| text[p as usize] < 4)
+    .collect();
+let mut sorted = Vec::new();
+build_ext_mem_for_positions(&text, positions, &ExtMemOpts::default(), |p| {
+    sorted.push(p);
     Ok(())
 })?;
+assert_eq!(sorted, [2, 4, 3, 0]);
 ```
 
 ## CLI

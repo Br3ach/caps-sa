@@ -36,17 +36,12 @@ kernel:
 | External-memory, disk-spilling sample-sort            | `build_ext_mem`                      |
 | Any of the three above, restricted to a subset        | `*_for_positions`                    |
 
-All four paths share the same SIMD LCP fast path (AVX-512BW hybrid →
-AVX2 → NEON → scalar), selected once per build entry via
-`LcpDispatch::detect()` and threaded into the inner loop as a function
-pointer — no per-call feature-detect overhead. The same byte-level
-SIMD function backs **every symbol width** via a byte-view dispatch in
-`LcpDispatch::lcp<S: Symbol>`: a single AVX-512 byte-compare followed
-by `byte_lcp / size_of::<S>()` recovers the symbol-LCP for `u16`,
-`u32`, `[u8; 3]`, `u64`, and any other `Symbol`. Measured on a Zen 5
-host this lifts the LCP function from ~200 ms scalar to 4–29 ms SIMD
-across widths (7× on `u64` to 45× on `u8` for a 1 M-symbol long-LCP
-microbench).
+Each build selects an LCP kernel once through `LcpDispatch::detect()`.
+For nonzero symbol widths, the kernel compares bytes and divides the
+matching byte count by the symbol size. A Zen 5 microbenchmark on one
+million symbols measured about 200 ms with scalar code and 4 to 29 ms
+with SIMD across the tested widths. Zero-sized symbols need only a
+comparison of the remaining lengths and the context limit.
 
 ## Example
 
@@ -55,23 +50,26 @@ use caps_sa::build_in_memory;
 
 let text = b"banana";
 let sa: Vec<u32> = build_in_memory(text);
+assert_eq!(sa, [5, 3, 1, 0, 4, 2]);
 // `sa` is the standard lexicographic suffix array of `text`. The
 // index type is generic — pick `u32`, `u64`, or `usize` for your input.
 ```
 
-For large inputs, stream the SA from disk-spilling buckets. Memory
-depends on the largest partition, which can contain all selected positions
-when many suffixes compare equal:
+The external builder emits one position at a time. This small example
+collects the results to check their order. For large inputs, write each
+position as it arrives to avoid storing another eight bytes per suffix.
 
 ```rust
 use caps_sa::{ExtMemOpts, build_ext_mem};
 
+let text = b"banana";
 let opts = ExtMemOpts::default();
-build_ext_mem(&text, &opts, |sa_pos| {
-    // `sa_pos` is the next suffix position in lex order.
-    // The caller streams these straight to disk / a packed array.
+let mut output = Vec::new();
+build_ext_mem(text, &opts, |sa_pos| {
+    output.push(sa_pos);
     Ok(())
 })?;
+assert_eq!(output, [5, 3, 1, 0, 4, 2]);
 ```
 
 Byte-valued workloads can optionally seed each external-memory phase-1 sort
@@ -104,7 +102,7 @@ Inputs with many repeated long contexts can opt into bounded geometric LCP
 memoization during the final partition merges:
 
 ```rust
-use caps_sa::{LcpMemoizationPolicy, PackedPrefixSeedPolicy};
+use caps_sa::{ExtMemOpts, LcpMemoizationPolicy, PackedPrefixSeedPolicy};
 
 let opts = ExtMemOpts::default()
     .packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly)
@@ -123,19 +121,26 @@ for when to enable it and how to tune it, and
 [`docs/geometric-memoization.md`](docs/geometric-memoization.md) for the full
 design and measurement record.
 
-For workflows that sort only a subset of positions (e.g. STAR-style
-genome indexing where many positions are filtered out — N's, spacers),
-hand only the positions you want sorted to `*_for_positions`. The
-others never enter the sort:
+A subset limits which suffixes can **start** at a position. It does not stop
+comparisons at omitted positions. To keep comparisons within each sequence,
+use `build_ext_mem_for_positions_with` and a `SegmentedText` provider.
+
+This example uses numeric codes 0 through 3 for A, C, G and T, and 4 for N.
+For ASCII sequence bytes, match the letters directly.
 
 ```rust
-use caps_sa::build_ext_mem_for_positions;
+use caps_sa::{ExtMemOpts, build_ext_mem_for_positions};
 
-let positions: Vec<u64> =
-    (0..text.len() as u64).filter(|&p| text[p as usize] < 4).collect();
-build_ext_mem_for_positions(&text, positions, &opts, |sa_pos| {
+let text = [3u8, 4, 0, 2, 1]; // T N A G C
+let positions: Vec<u64> = (0..text.len() as u64)
+    .filter(|&p| text[p as usize] < 4)
+    .collect();
+let mut sorted = Vec::new();
+build_ext_mem_for_positions(&text, positions, &ExtMemOpts::default(), |p| {
+    sorted.push(p);
     Ok(())
 })?;
+assert_eq!(sorted, [2, 4, 3, 0]);
 ```
 
 ## Algorithm

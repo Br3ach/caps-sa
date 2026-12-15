@@ -9,9 +9,9 @@ caps-sa is a Rust port of **CaPS-SA** (Khan et al., WABI 2023). This page sketch
 
 The in-memory kernel is a **parallel merge-sort** over suffix positions. The trick is in the two-way merge: an **LCP array** travels alongside each sorted run, recording the longest common prefix between each suffix and its predecessor in that run.
 
-When merging two runs, the carried LCPs let the merge decide the order of the two front candidates in **`O(1)` in two of three cases**, falling back to a symbol-by-symbol scan only when the carried LCP exactly equals the current boundary. This is what avoids the `O(n²)` blow-up of a naive suffix comparison sort on repetitive text. The three-case analysis lives in `src/sample_sort.rs::merge`.
+The merge compares two LCP lengths. When they differ, it can choose the next suffix in constant time. When they match, the kernel may need to scan more symbols. See `merge` in `src/sample_sort.rs`.
 
-When a fallback scan *is* needed, it runs through the **SIMD LCP fast path** (see below).
+Long repeats can still require quadratic work. Consider a text of identical bytes with power-of-two length `n ≥ 2`. With default, unbounded comparisons, the first round of ordinary merge sort alone compares `n/2` pairs with matching lengths `n−1, n−3, …, 1`. That adds up to `n²/4` matching symbols.
 
 ## 2. Sample sort
 
@@ -29,7 +29,7 @@ The external-memory path (`build_ext_mem`) spills partition buckets to disk. Eac
 
 Several merges can run at once. Completed partitions can also wait in memory for earlier ones to be emitted. With few partitions, even a balanced build can hold all results at once. When sizing a build, include the text, the position source, bucket metadata and the working buffers for each phase. The explicit subset builders retain the input `Vec<u64>` through emission, including duplicates. The filter builder uses a bitmap and a rank index instead.
 
-The bucket pool collapses the `p` logical partition buckets onto a small set of physical temp files (one per worker by default) to keep kernel-level write contention bounded. Tuning knobs—subproblem count, working directory, physical file count, packed-prefix seed, and LCP memoization policy—are on [`ExtMemOpts`](/caps-sa/reference/api/#extmemopts).
+The bucket pool maps the `p` partitions to temporary files. By default it opens one file per worker, up to `p` files. Smaller pools can reduce file descriptor usage. See [`ExtMemOpts`](/caps-sa/reference/api/#extmemopts).
 
 :::note[Positioned I/O]
 The pooled bucket path uses positioned reads/writes (`pread`/`pwrite` on Unix, `seek_read`/`seek_write` on Windows) so many workers can share one file handle without a shared cursor. It is portable across Unix and Windows as of v0.6.1.
@@ -60,17 +60,11 @@ the API, evidence, and selection guidance.
 
 Every path shares one LCP routine, selected once per build via `LcpDispatch::detect()` and threaded into the inner loop as a function pointer — no per-call feature detection. The dispatch ladder is **AVX-512BW hybrid → AVX2 → NEON → scalar**.
 
-A single byte-level SIMD compare backs **every symbol width**: an AVX-512 byte-compare followed by `byte_lcp / size_of::<S>()` recovers the symbol-LCP for `u16`, `u32`, `[u8; 3]`, `u64`, and any other `Symbol`. Measured on a Zen 5 host this lifts the LCP function from ~200 ms scalar to **4–29 ms** across widths (7× on `u64` up to 45× on `u8` for a 1 M-symbol long-LCP microbenchmark).
+For symbols of nonzero size, divide the matching byte count by the symbol size to recover the number of complete matching symbols. Zero-sized symbols have no bytes to compare. The kernel uses the shorter remaining length, bounded by the context limit.
 
 ## Generalized suffix arrays
 
-To build a **generalized** SA over many sequences, concatenate the sequences and
-provide a [`LimitProvider`](/caps-sa/reference/api/#limitprovider) that stops
-comparisons at their boundaries. `SegmentedText` implements the common case;
-custom providers can also define boundary ordering. This avoids widening the
-alphabet with a distinct sentinel for every sequence.
-
-For callers that can't afford the sentinel bytes, a [`LimitProvider`](/caps-sa/reference/api/#segmented-texts) lets the merge **stop LCP scans at segment boundaries** directly. `SegmentedText` carries the cumulative segment ends and automatically adds a compact coarse lookup directory for large segment collections; `PlainText` (the default) imposes no boundaries and monomorphizes to the same assembly as the un-segmented path.
+To build a **generalized** SA, concatenate the sequences and provide a [`LimitProvider`](/caps-sa/reference/api/#segmented-texts) that stops comparisons at their boundaries. `SegmentedText` uses cumulative ends and adds a coarse directory for large collections. Custom providers can also define how segment ends sort.
 
 ## Reference
 

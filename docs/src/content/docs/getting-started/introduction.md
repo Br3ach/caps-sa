@@ -22,7 +22,7 @@ T = b a n a n a            sorted suffixes        SA
                            2  n a n a                2
 ```
 
-Building the SA is the expensive step: a naive comparison sort is `O(n²)` in the worst case because suffix comparisons can scan long shared prefixes. caps-sa keeps comparisons cheap by carrying an **LCP** (longest-common-prefix) array alongside each sorted run, so the merge usually decides an order in `O(1)`.
+Comparing suffixes can require scanning long shared prefixes. The merge carries a longest common prefix (LCP) array alongside each sorted run so that it can often decide the next position without scanning more symbols.
 
 ## Two ways to use it
 
@@ -37,12 +37,12 @@ See [The library & the CLI](/caps-sa/concepts/crates/) for how they relate.
 
 | Situation | Entry point | Notes |
 | --- | --- | --- |
-| Text fits comfortably in RAM | `build_in_memory` | Parallel merge-sort. Returns a `Vec<I>`. |
+| Text and work arrays fit in RAM | `build_in_memory` | For `n` suffixes, budget for four arrays of `n` indices in addition to the text. |
 | Huge text, RAM-rich host | `build_in_memory_sample_sort` | Sample-sort, RAM-only buckets; streams positions. |
 | Large text | `build_ext_mem` | Spills buckets to disk. Memory depends on [partition sizes and concurrency](/caps-sa/concepts/algorithm/#3-external-memory). |
 | Only a subset of positions | any `*_for_positions` | Sort just the positions you pass; the rest never enter the sort. |
 
-All paths produce the same lexicographic SA with the same "shorter suffix sorts first" tie-break, and share the same SIMD LCP kernel.
+The default builders sort complete suffixes lexicographically, with a shorter prefix first. A finite comparison cap or custom segment order can change the result. Positions that compare equal need not appear in the same relative order across builds.
 
 ## Status
 

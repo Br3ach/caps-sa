@@ -4,16 +4,15 @@
 //! and cache-friendly suffix-array constructor based on sample sort with
 //! LCP-enhanced comparison.
 //!
-//! The crate is generic over the symbol type (`u8`, `u16`, …; any `Ord + Copy`)
-//! and the index type (`u32`, `u64`; via the [`Index`] trait). It produces a
-//! standard lexicographic suffix array. Callers who need a *generalized* suffix
-//! array can supply a [`LimitProvider`] (for example [`SegmentedText`]) to stop
+//! The crate is generic over [`Symbol`] and [`Index`]. The default builders
+//! produce a standard lexicographic suffix array. For a generalized suffix
+//! array, supply a [`LimitProvider`] (for example [`SegmentedText`]) to stop
 //! comparisons at string boundaries and define their boundary ordering. This
 //! avoids enlarging the symbol alphabet with one distinct sentinel per input
 //! string.
 //!
-//! Phase 1 of the port provides the **in-memory** algorithm; the external-memory
-//! variant (disk-spilling buckets) is layered on top in a later phase.
+//! [`build_in_memory`] returns a vector. [`build_ext_mem`] spills buckets
+//! to disk and passes sorted positions to a callback.
 //!
 //! [CaPS-SA]: https://github.com/jamshed/CaPS-SA
 
