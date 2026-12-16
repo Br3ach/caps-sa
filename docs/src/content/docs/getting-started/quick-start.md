@@ -21,7 +21,7 @@ The result is a *standard* lexicographic suffix array with the "shorter suffix s
 
 ## Library: external-memory, streaming
 
-For large inputs, stream the SA out of the disk-spilling sample-sort so it is never fully materialised in RAM. You receive each position, in lex order, through a closure:
+For large inputs, the external-memory builder spills buckets to disk and passes each position to a closure in lexicographic order. [Partition sizes and concurrency](/caps-sa/concepts/algorithm/#3-external-memory) affect peak RAM.
 
 ```rust
 use caps_sa::{ExtMemOpts, build_ext_mem};

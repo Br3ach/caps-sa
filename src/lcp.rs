@@ -4,8 +4,8 @@
 //! and `include/Genomic_Text.hpp`). Performance-critical callers (the
 //! merge-sort and cascade-merge inner loops) construct a [`LcpDispatch`]
 //! **once** at the top of the SA build and pass it through. The dispatch
-//! holds a function pointer chosen by [`is_x86_feature_detected!`] /
-//! [`is_aarch64_feature_detected!`] at construction time, so the hot path
+//! holds a function pointer chosen by `is_x86_feature_detected!` /
+//! `is_aarch64_feature_detected!` at construction time, so the hot path
 //! is a single indirect call through a register — no per-call atomic
 //! loads, no per-call feature-detection branches.
 //!

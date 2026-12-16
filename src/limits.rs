@@ -160,10 +160,9 @@ impl LimitProvider for PlainText {
 /// boundary. Large collections automatically add a compact coarse directory,
 /// reducing the binary search to the boundaries inside one position block.
 ///
-/// Base storage is `8 × n_segments` bytes for the cumulative ends. For at
-/// least 256 segments, the optional `u32` directory adds at most 8 MiB and at
-/// most another `8 × n_segments` bytes. This remains much smaller than a
-/// per-symbol boundary bitmap or a widened text alphabet at genome scale.
+/// Cumulative ends use eight bytes per segment. The optional directory
+/// stores one `u32` per block and a final entry. Its entries occupy at most
+/// `8 × n_segments + 4` bytes and less than 8 MiB.
 ///
 /// Lookup is `O(log n_segments)` in the fallback and `O(log b)` with the
 /// directory, where `b` is the number of boundaries in one coarse block. The
@@ -202,8 +201,7 @@ impl BoundaryDirectory {
     /// Small segment collections already fit comfortably in cache and do not
     /// repay an extra directory lookup. Large collections get at most two
     /// million coarse blocks and roughly two blocks per end when text length
-    /// permits it. The directory therefore occupies at most 8 MiB and at most
-    /// eight additional bytes per segment.
+    /// permits it. The directory also stores one terminal entry.
     const MIN_ENDS: usize = 256;
     const MAX_BLOCKS: usize = 2_000_000;
 

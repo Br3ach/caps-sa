@@ -370,9 +370,8 @@ impl<T: BucketRecord> ExtMemBucket<T> {
     /// Create a new bucket; the backing file is created lazily on first
     /// flush. `work_dir` is the directory used for the temp file.
     ///
-    /// Now only used by the unit tests — `build_ext_mem` switched to
-    /// [`PooledExtMemBucket`] for its 2·p backing storage. Retained
-    /// for callers who explicitly want one file per bucket.
+    /// Tests use this constructor. The external builder uses one
+    /// [`PooledExtMemBucket`] per partition.
     #[allow(dead_code)]
     pub fn new(work_dir: impl AsRef<Path>, prefix: impl Into<String>) -> Self {
         Self::with_buffer_records(work_dir, prefix, DEFAULT_BUFFER_RECORDS)
@@ -656,15 +655,8 @@ impl<T: BucketRecord> PooledExtMemBucket<T> {
     /// region of the shared file via `cursor.fetch_add`, and `pwrite`
     /// the bytes. Records the extent so `load_all` can recover them.
     ///
-    /// The scratch buffer is intentionally per-call rather than held
-    /// in `self`: a persistent per-bucket scratch grows to the
-    /// largest write the bucket ever sees (e.g. the full sorted
-    /// subarray during phase 1 — ~6 MB at human-genome scale). With
-    /// 2·p buckets each holding 6 MB, peak RSS balloons by tens of
-    /// GB. Per-call allocation is ~µs each; the ~100 K flushes of a
-    /// human-scale run cost ~100 ms of allocator work — well below
-    /// the noise floor of the build, and worth it to keep peak RAM
-    /// bounded.
+    /// Allocate scratch per write so that each partition bucket does
+    /// not retain a buffer sized to its largest write.
     fn write_extent(&mut self, rs: &[T]) -> io::Result<()> {
         let n_records = rs.len();
         if n_records == 0 {

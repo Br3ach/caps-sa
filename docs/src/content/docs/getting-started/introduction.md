@@ -5,7 +5,7 @@ description: What caps-sa is, what a suffix array is, and when to reach for it.
 
 **caps-sa** is a pure-Rust implementation of **CaPS-SA** (Khan et al., *Cache-friendly, Parallel Suffix array construction*, WABI 2023) — a parallel, cache-friendly suffix array constructor built on sample sort with LCP-enhanced comparison.
 
-It produces a **standard lexicographic suffix array**, is generic over both the symbol type and the index width, and scales to human-genome inputs (≈ 6 × 10⁹ symbols) on commodity hardware through an external-memory path that streams the sorted positions out as they are produced — so the full array never has to live in RAM.
+It produces a **standard lexicographic suffix array** and supports different symbol types and index widths. For genome-scale inputs, the external-memory path spills buckets to disk and passes sorted positions to the caller.
 
 ## What is a suffix array?
 
@@ -37,9 +37,9 @@ See [The library & the CLI](/caps-sa/concepts/crates/) for how they relate.
 
 | Situation | Entry point | Notes |
 | --- | --- | --- |
-| Text fits comfortably in RAM | `build_in_memory` | Parallel merge-sort. Returns a `Vec<I>`. |
+| Text and work arrays fit in RAM | `build_in_memory` | Budget for four arrays of `n` indices, including the result, plus the text. |
 | Huge text, RAM-rich host | `build_in_memory_sample_sort` | Sample-sort, RAM-only buckets; streams positions. |
-| Huge text, bounded RAM | `build_ext_mem` | Disk-spilling sample-sort; peak RAM `~O(text + n/p)`. |
+| Large text | `build_ext_mem` | Spills buckets to disk. Memory depends on [partition sizes and concurrency](/caps-sa/concepts/algorithm/#3-external-memory). |
 | Only a subset of positions | any `*_for_positions` | Sort just the positions you pass; the rest never enter the sort. |
 
 All paths produce the same lexicographic SA with the same "shorter suffix sorts first" tie-break, and share the same SIMD LCP kernel.

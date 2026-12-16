@@ -15,7 +15,7 @@ The primary deliverable, published on [crates.io](https://crates.io/crates/caps-
 caps-sa = "0.7"
 ```
 
-It exposes a family of `build_*` entry points returning either an in-memory `Vec<I>` or streaming positions through a caller closure. This is the form other tools embed — for example, it backs the genome-index suffix-array construction in [`rustar-aligner`](https://github.com/scverse/rustar-aligner), which uses the filtered, segmented external-memory path to pack the SA straight to disk without ever holding it in RAM.
+The `build_*` functions either return a `Vec<I>` or pass sorted positions to a callback. A caller such as [`rustar-aligner`](https://github.com/scverse/rustar-aligner) can pack positions as they arrive without collecting a separate output vector.
 
 See the [Library API](/caps-sa/reference/api/) for the full surface.
 
