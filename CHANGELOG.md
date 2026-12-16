@@ -4,6 +4,10 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ## Unreleased
 
+### Fixed
+
+- Check segment totals without wrapping or truncating them.
+
 ### Added
 
 - Opt-in `PackedPrefixSeedPolicy` for seeding external-memory phase-1 sorts
