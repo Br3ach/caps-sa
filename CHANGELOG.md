@@ -4,6 +4,10 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ## Unreleased
 
+### Fixed
+
+- Limit the temporary file pool to the number of partitions.
+
 ### Added
 
 - Opt-in `PackedPrefixSeedPolicy` for seeding external-memory phase-1 sorts
