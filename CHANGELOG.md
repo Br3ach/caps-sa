@@ -4,6 +4,11 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ## Unreleased
 
+### Fixed
+
+- Reject invalid streaming subset starts before emission, including an
+  offset equal to the text length, instead of silently narrowing them.
+
 ### Added
 
 - Opt-in `PackedPrefixSeedPolicy` for seeding external-memory phase-1 sorts
