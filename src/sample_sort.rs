@@ -428,11 +428,16 @@ macro_rules! merge_body {
         let mut lim_b_cache: Option<(usize, usize)> = None;
 
         while i_a < len_a && i_b < len_b {
-            if i_a + PREFETCH_DISTANCE < len_a {
-                prefetch_symbol($text, arr_a[i_a + PREFETCH_DISTANCE].to_usize() + m);
-            }
-            if i_b + PREFETCH_DISTANCE < len_b {
-                prefetch_symbol($text, arr_b[i_b + PREFETCH_DISTANCE].to_usize() + m);
+            // Zero-sized symbols have no bytes to fetch. Their logical
+            // length can reach usize::MAX, so adding this pair's prefix
+            // to a different suffix's start could overflow.
+            if std::mem::size_of::<S>() != 0 {
+                if i_a + PREFETCH_DISTANCE < len_a {
+                    prefetch_symbol($text, arr_a[i_a + PREFETCH_DISTANCE].to_usize() + m);
+                }
+                if i_b + PREFETCH_DISTANCE < len_b {
+                    prefetch_symbol($text, arr_b[i_b + PREFETCH_DISTANCE].to_usize() + m);
+                }
             }
 
             let l_a = lcp_a[i_a].to_usize();
@@ -1037,6 +1042,22 @@ mod tests {
             lim_b.cmp(&lim_a).then(pa.cmp(&pb))
         });
         sa
+    }
+
+    #[test]
+    fn zero_sized_suffix_lookahead_does_not_overflow() {
+        let text = vec![[0u8; 0]; usize::MAX];
+        let lp = StarConvention {
+            inner: SegmentedText::from_ends(text.len(), vec![text.len() as u64]),
+        };
+        let half = PREFETCH_DISTANCE + 2;
+        let expected: Vec<usize> = (0..2 * half).collect();
+        let mut starts = expected.clone();
+        // Start the sorted halves at 0 and 1. After emitting 0, adding
+        // their common prefix (usize::MAX - 1) to either lookahead overflows.
+        starts.swap(1, half);
+        let got = build_in_memory_for_positions_with(&text, starts, &lp, &Opts::default());
+        assert_eq!(got, expected);
     }
 
     #[test]
