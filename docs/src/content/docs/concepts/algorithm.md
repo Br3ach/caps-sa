@@ -21,11 +21,17 @@ For inputs too large for a single merge-sort pass, caps-sa wraps the kernel in a
 2. **Sort + distribute.** Split positions into `p` subarrays. Sort each in an outer Rayon task, binary-search its pivot splits, and write each sorted slice directly to its final partition bucket.
 3. **Per-partition merge.** Load each partition's bucket, cascade 2-way LCP-enhanced merges over its sub-slices, and emit the resulting sorted positions through the caller's closure.
 
-Because the partitions are globally ordered, emitting them in turn yields the full SA in lexicographic order, and **peak RAM stays bounded at `~O(text + n/p)` per worker** regardless of input size.
+Emitting partitions in sequence produces the suffix array in lexicographic order.
 
 ## 3. External memory
 
-The external-memory path (`build_ext_mem`) is the default for production-scale genomes. Final partition buckets are **disk-spilling**. Positions are read back partition-by-partition only when that partition is merged, then streamed straight out—the suffix array is **never fully materialised in memory**.
+`build_ext_mem` spills partition buckets to disk. Each merge loads one whole partition. With `n` selected positions and `p` balanced partitions, that is about `n/p` records per merge. If all selected suffixes compare equal, they can land in a single partition.
+
+For a partition of `m` records, the merge workspace holds two position arrays and two LCP arrays of `m` entries each. A completed merge retains one position array until emission. Several merges can run at once.
+
+With `T` Rayon workers, the default emitter collects up to `4 × T` partition results before calling the output callback. If `p ≤ 4 × T`, all sorted positions can be in memory together, even with balanced partitions. Ordered emission can release results earlier, but later partitions may still wait for earlier ones.
+
+Also budget for the text, bucket metadata and phase-specific working buffers. Both streaming builders that accept explicit positions retain the input `Vec<u64>` through emission. The external filter builder keeps a bitmap and cumulative counts until the partition buckets are filled.
 
 The bucket pool collapses the `p` logical partition buckets onto a small set of physical temp files (one per worker by default, capped at `p`) to keep kernel-level write contention bounded. Tuning knobs—subproblem count, working directory, physical file count, and LCP memoization policy—are on [`ExtMemOpts`](/caps-sa/reference/api/#extmemopts).
 

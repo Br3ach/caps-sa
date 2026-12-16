@@ -10,15 +10,15 @@
 //!    In parallel, sort each with a task-local LCP merge-sort, split it by the
 //!    pivots, and write each sorted slice directly to its final partition
 //!    bucket. The complete intermediate subarray spill is avoided.
-//! 3. **Per-partition merge.** Load each partition's bucket into RAM
-//!    (≈ `n / p` records); cascade 2-way LCP-enhanced merges across the
-//!    `p` sub-subarrays to produce that partition's globally-sorted slice.
+//! 3. **Per-partition merge.** Load a whole bucket into RAM, about
+//!    `n / p` records for balanced partitions. Merge its sorted slices
+//!    using a cascade of two-way LCP-enhanced merges.
 //! 4. **Stream output.** Iterate partitions in order and emit each
 //!    position via the caller's closure.
 //!
-//! Peak RAM is the text plus bounded per-worker phase-1 scratch and in-flight
-//! `O(n / p)` partition merge buffers. The full suffix array is never
-//! materialized in RAM.
+//! Budget for the text, position source, bucket metadata and working buffers.
+//! Several partitions can be in memory at once, including completed results
+//! awaiting emission. A single partition can hold all selected positions.
 
 use std::cmp::Ordering;
 use std::io;
@@ -251,8 +251,9 @@ fn into_io_result(result: Result<(), BuildError<io::Error>>) -> io::Result<()> {
     }
 }
 
-/// Build the suffix array of `text` with bounded RAM, streaming each
-/// output position to `emit` in lexicographic order.
+/// Build the suffix array of `text` with disk-backed buckets and pass each
+/// position to `emit` in lexicographic order. Each merge loads a full partition,
+/// which can contain all selected positions.
 ///
 /// Returns an [`io::Error`] if temp-file I/O fails. The callback may also
 /// return an error to abort construction. Temporary bucket state is discarded
@@ -404,9 +405,7 @@ where
     L: LimitProvider,
     F: FnMut(u64) -> Result<(), E>,
 {
-    // We hold a reference to `positions` for the duration of the build;
-    // `phase1_sort_sample_spill` copies each chunk out. The Vec is
-    // dropped once phase 1 returns.
+    // The outer builder retains the positions vector through emission.
     if positions_fit_u32(text.len()) {
         build_ext_mem_inner::<S, u32, L, E, F>(
             text,
@@ -430,19 +429,9 @@ where
 /// text positions instead of a pre-materialised `Vec<u64>` of kept
 /// positions.
 ///
-/// caps-sa walks the predicate **once** to build a bitmap of kept
-/// positions + a tiny per-block popcount prefix-sum (together ~`n / 8`
-/// bytes — ~770 MB on the human genome, vs the ~50 GB the equivalent
-/// `Vec<u64>` would take). Phase 1's per-subarray fill is then driven
-/// by popcount-walking the bitmap; the predicate is **never invoked
-/// again** after the initial build. See the crate-internal
-/// `FilteredSource` for the memory accounting and the inner loop.
-///
-/// Use this entry when the caller already has the text in RAM and
-/// the kept positions are described by a cheap per-position
-/// predicate (e.g. STAR's `text[p] < 4` for ACGT-only suffix
-/// sampling). It is **the right entry for genome-scale inputs** —
-/// the `Vec<u64>` path can dominate peak RSS otherwise.
+/// The predicate runs once per text position. Later reads use a bitmap
+/// and per-block counts. The bitmap uses one `u64` per 64 text positions,
+/// rounded up. For sparse selections an explicit list can be smaller.
 ///
 /// `keep` is invoked from rayon worker threads in parallel during
 /// the bitmap build; it must be `Send + Sync` (typically a plain
@@ -594,12 +583,8 @@ where
         t.elapsed().as_secs_f64()
     ));
 
-    // Drop the position source as soon as phase 1 returns. For
-    // `PositionSource::Subset` this frees
-    // the caller's `Vec<u64>` (e.g. ~47 GB on a human-scale
-    // _for_positions build); for `PositionSource::Filtered` it
-    // frees the bitmap + cumsum (~770 MB); for `Identity` it's a
-    // no-op. Phase 4 needs only the text and partition buckets.
+    // Release the filtered bitmap and cumulative counts before phase 4.
+    // The explicit subset source only borrows its positions.
     drop(source);
 
     let t = Instant::now();
@@ -621,17 +606,11 @@ where
     result
 }
 
-/// Same algorithm as [`build_ext_mem_inner`] but with the disk-backed
-/// [`ExtMemBucket`] replaced by [`InMemBucket`] throughout — phase 1
-/// sorts each subarray and keeps the result in a `Vec<SaLcp<I>>`,
-/// phase 3 distributes into in-RAM partition Vecs, phase 4 cascade-
-/// merges the in-RAM partitions. No disk I/O.
-///
-/// Trades RAM for wall time: peak memory is ~`n × sizeof(SaLcp<I>)`
-/// (the post-phase-1 records sitting around until phase 3 consumes
-/// them), so ~25 GB on the human genome with `I = u32`. In exchange,
-/// the disk-spill / distribute-write / partition-load round-trip is
-/// gone — useful on machines with enough RAM to hold the working set.
+/// The in-memory path sorts subarrays, selects pivots from their samples,
+/// then distributes records to RAM-backed partitions for merging.
+/// One set of records takes `n × size_of::<SaLcp<I>>()` bytes. Peak usage
+/// also depends on overlapping source and destination buffers, working
+/// arrays, the text and any caller-supplied position vector.
 fn build_in_memory_ss_inner<S, I, L, E, F>(
     text: &[S],
     source: PositionSource<'_>,
@@ -855,58 +834,30 @@ where
 
 /// Source of the positions to sort.
 ///
-/// - [`PositionSource::Identity`] is the all-suffixes case `0..n`;
-///   avoids materialising a `Vec<u64>` of length `n`, which on the
-///   human genome would itself be ~50 GB.
-/// - [`PositionSource::Subset`] holds a caller-supplied `&[u64]` of
-///   the positions to sort, in any order. Random-access by index.
-/// - [`PositionSource::Filtered`] is the streaming-predicate variant:
-///   the caller hands in a `Fn(u64) -> bool` over text positions and
-///   caps-sa walks the filter forward through the text on demand. A
-///   tiny prefix-sum (`text.len() / BLOCK_SIZE × 8` B ≈ 760 KB on
-///   the human genome at the 64 KB block size) lets `fill_chunk`
-///   locate the i-th kept position in `O(log n_blocks + BLOCK_SIZE +
-///   chunk_size)`. **No kept-positions list is materialised** — the
-///   memory saving over `Subset` is `≈ 8 × n_kept` bytes, dominant
-///   on genome-scale inputs.
+/// - [`PositionSource::Identity`] generates starts on demand.
+/// - [`PositionSource::Subset`] borrows the caller's `u64` starts.
+///   The entries occupy eight bytes per selected start.
+/// - [`PositionSource::Filtered`] uses a bitmap and per-block counts.
 enum PositionSource<'a> {
     Identity(usize),
     Subset(&'a [u64]),
     Filtered(FilteredSource),
 }
 
-/// Block size in **u64 words** for [`FilteredSource`]'s popcount
-/// prefix-sum. With 1024 words per block (64 K text bits) the
-/// prefix-sum stores one `u64` per block — ~760 KB for the human
-/// genome — and each `fill_chunk` walks at most one block (≈ 8 KB)
-/// in cache before emitting the first kept position.
+/// Bitmap words per block. Each block covers up to 65,536 text positions.
+/// The count table has one `u64` per block plus a final total.
 const FILTERED_WORDS_PER_BLOCK: usize = 1024;
 
 /// Streaming position source backed by a **bitmap** of kept positions
 /// plus a per-block popcount prefix-sum. No `Vec<u64>` of kept positions
 /// is ever materialised.
 ///
-/// Memory: `(n + 7) / 8` bytes for the bitmap (~770 MB on the human
-/// genome at `n ≈ 6.2 B`) + `8 × n_blocks` for the prefix sum
-/// (~760 KB). The 47 GB `Vec<u64>` the [`Subset`][PositionSource::Subset]
-/// variant requires goes away entirely.
+/// The retained entries occupy `8 × (n_words + n_blocks + 1)` bytes.
+/// Construction also uses one temporary `u64` count per block.
 ///
-/// Lookup path inside [`fill_chunk`]:
-/// 1. `partition_point` the prefix-sum to find the block containing
-///    the `start`-th kept position (`O(log n_blocks)` ≈ 17 ops).
-/// 2. Walk that block's bitmap words `popcount`-by-`popcount` until
-///    we've skipped the right number of set bits to reach `start`.
-/// 3. Walk forward through bitmap words using `trailing_zeros`-style
-///    iteration, emitting each set bit's position to `dst`. Inner
-///    loop is `O(chunk_size / 64)` u64 ops — no per-text-position
-///    closure calls, branch-light, cache-resident.
-///
-/// A truly `O(1)` select-1 structure (darray / Elias-Fano) on top
-/// of the bitmap would shrink step (1)+(2) further; with
-/// `chunk_size` ≈ 750 K and only `p` ≈ 8192 fill_chunk calls per
-/// build, the `O(log n_blocks)` + at-most-one-block-walk cost is
-/// already a rounding error. See `bench/README.md` for the
-/// follow-up note if that ever changes.
+/// [`Self::fill_chunk`] binary-searches the counts and scans at most one
+/// block to locate the first selected position. It then visits every word
+/// through the last requested position, including gaps in sparse selections.
 struct FilteredSource {
     text_len: usize,
     total_kept: usize,
@@ -1172,16 +1123,10 @@ fn chunk_bounds(n: usize, chunk_size: usize, i: usize) -> (usize, usize) {
     (start, start.saturating_add(chunk_size).min(n))
 }
 
-/// Phase 1: sort each subarray in parallel, sample from it, and keep
-/// its `(position, lcp)` records in a separate in-memory bucket.
-///
-/// One Rayon task per subarray. When `p` provides at least one outer task per
-/// worker, the sort recursion stays local to that task, avoiding nested
-/// scheduler work and preventing a worker from retaining one subarray's
-/// scratch while stealing another outer task. Smaller values of `p`
-/// retain recursive parallelism. With auto `p` (target
-/// chunk ~64 K records until the 8,192 cap binds), peak scratch is bounded by
-/// the number of workers rather than the number of subarrays.
+/// In-memory sample sort keeps each sorted subarray in a separate bucket.
+/// When there are at least as many subarrays as workers, each task sorts
+/// locally. Otherwise it can split its sort across workers. Scratch space
+/// depends on both subarray size and the number of live tasks.
 #[allow(clippy::too_many_arguments)]
 fn phase1_sort_sample_spill<S, I, L, B, MkB>(
     text: &[S],
@@ -1702,9 +1647,8 @@ where
 /// order. Ordered calls entered from a Rayon worker divide the outer chunk into
 /// sub-batches of at most `T` partitions and emit each sub-batch before merging
 /// the next. Default emission collects the whole outer chunk before emitting
-/// it. Each active merge holds two position/LCP sides. Between outer chunks all
-/// merge storage is dropped, so residency scales with bounded in-flight work
-/// rather than the total suffix-array length.
+/// it. Active merges hold working arrays. Completed positions may wait
+/// for emission. One outer chunk can include all records.
 #[allow(clippy::too_many_arguments)]
 fn phase4_merge_and_emit<S, I, L, B, E, F>(
     text: &[S],
@@ -1737,14 +1681,8 @@ where
     // cores idle waiting (observed: 52% parallel efficiency on
     // GRCh38 / 32 t).
     //
-    // Bumping the chunk to `4 × num_threads` gives rayon four
-    // partitions per thread to dispatch — fast threads can steal from
-    // slow neighbours, smoothing out the size variance. Peak RAM
-    // grows linearly: each in-flight merged partition holds its
-    // result `Vec<I>` (~3 MB at human-genome scale with `u32`
-    // indices), so the chunk's transient cost goes from `32 × 3 MB =
-    // 96 MB` to `128 × 3 MB = 384 MB` — well within the budget we
-    // already spend on phase 1.
+    // A larger batch gives workers more tasks to steal. The batch limit
+    // counts partitions. Their sizes determine how much memory they need.
     let chunk_size = rayon::current_num_threads().max(1) * 4;
 
     // Sum elapsed time across partitions. Parallel intervals can overlap,
@@ -2229,13 +2167,8 @@ where
     Ok(result)
 }
 
-/// Reusable ping-pong scratch for the partition cascade merge.
-///
-/// Holds two `(sa, lcp)` buffers each sized to the largest partition seen.
-/// The cascade alternates reads from one side and writes to the other,
-/// flipping a `src_is_a` flag after each level. Avoids the
-/// per-level allocations that the previous immutable-`Vec` cascade
-/// performed for every pair of sub-subarrays.
+/// Workspace for one partition. Each side holds one position array and
+/// one LCP array sized to this partition. Merge levels alternate sides.
 struct CascadeWorkspace<I> {
     a_sa: Vec<I>,
     a_lcp: Vec<I>,

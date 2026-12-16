@@ -6,9 +6,8 @@ cache-friendly, parallel, sample-sort-based suffix array constructor.
 The crate is generic over the symbol type (`u8`, `u16`, `u32`, `u64`,
 `[u8; N]`, … — anything implementing the [`Symbol`] trait) and the
 index type (`u32`, `u64`, `usize`), produces a standard lexicographic
-suffix array, and scales to human-genome inputs (≈ 6 × 10⁹ symbols) on
-commodity hardware via an external-memory sample-sort path that
-streams the SA out as positions are emitted.
+suffix array, and supports genome-scale inputs through an external-memory
+sample sort that streams sorted positions to the caller.
 
 📖 **Documentation:** <https://combine-lab.github.io/caps-sa/>
 
@@ -132,9 +131,10 @@ The external-memory path wraps that kernel in a sample-sort:
    cascade 2-way LCP-enhanced merges over its sub-subarrays, emit the
    resulting sorted positions via the caller-supplied closure.
 
-Peak RAM is bounded at `~O(text + n/p)` per worker regardless of
-input size; the SA is never fully materialised — partitions are
-streamed out in lex order.
+For `n` selected positions split evenly across `p` partitions, each merge
+handles about `n/p` records. A single partition can hold all `n` records.
+Several merges and completed results can occupy RAM at the same time.
+Include the text, position source and working buffers in the memory budget.
 
 ## Performance — short version
 

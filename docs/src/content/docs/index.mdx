@@ -22,7 +22,7 @@ export const installCode = `<span class="comment"># Library · add to your crate
   <div>
     <h1>caps-sa</h1>
     <p class="lead">A pure-Rust implementation of <em>CaPS-SA</em> — a cache-friendly, parallel, sample-sort-based <em>suffix array</em> constructor (Khan et al., WABI 2023).</p>
-    <p class="lead-2">Generic over the symbol type (<code>u8</code>, <code>u16</code>, … any <code>Symbol</code>) and index width. Scales to human-genome inputs (≈ 6 × 10⁹ symbols) on commodity hardware via an external-memory path that streams the SA out as positions are emitted.</p>
+    <p class="lead-2">Generic over the symbol type (<code>u8</code>, <code>u16</code>, … any <code>Symbol</code>) and index width. The external-memory path supports genome-scale inputs and streams sorted positions to the caller.</p>
     <div class="capssa-btns capssa-hero-btns">
       <a href="/caps-sa/getting-started/introduction/" class="primary">Documentation</a>
       <a href="https://github.com/COMBINE-lab/caps-sa">GitHub ↗</a>
@@ -39,7 +39,7 @@ export const installCode = `<span class="comment"># Library · add to your crate
 
 <section class="capssa-section">
   <h2>Genome-scale, on commodity hardware.</h2>
-  <p class="lede">GRCh38 (3.1 GB, ≈ 6 × 10⁹ symbols), 32 threads on an AMD EPYC 9575F. Measured against the upstream C++ CaPS-SA reference.</p>
+  <p class="lede">GRCh38 (3.1 GB), 32 threads on an AMD EPYC 9575F. Measured against the upstream C++ CaPS-SA reference.</p>
   <div class="capssa-stats">
     <div class="capssa-stat">
       <div class="num">5.03 GB</div>
@@ -74,7 +74,7 @@ export const installCode = `<span class="comment"># Library · add to your crate
       <div class="n">02</div>
       <div>
         <h3>In-memory & external-memory</h3>
-        <p>A parallel merge-sort and an in-memory sample-sort for RAM-rich hosts; a disk-spilling sample-sort when the SA can't fit. Same SA, same kernel.</p>
+        <p>Choose an in-memory sort or spill partition buckets to disk. Each external merge still needs room for a full partition.</p>
       </div>
     </div>
     <div class="capssa-feat">
@@ -88,7 +88,7 @@ export const installCode = `<span class="comment"># Library · add to your crate
       <div class="n">04</div>
       <div>
         <h3>Streaming output</h3>
-        <p>The external-memory path emits SA positions in lex order through a caller closure. Peak RAM stays bounded at <code>{'~O(text + n/p)'}</code> — the SA is never fully materialised.</p>
+        <p>The external-memory path spills buckets to disk and emits sorted positions through a callback. Several partitions can be in memory at once, and a single partition can hold all positions.</p>
       </div>
     </div>
     <div class="capssa-feat">

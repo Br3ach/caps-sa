@@ -26,7 +26,7 @@ where S: Symbol, I: Index;
 
 ## Streaming builders
 
-Emit each SA position (as `u64`, in lex order) through a closure instead of allocating the whole array. Both the external-memory and in-memory sample-sort paths share this shape.
+Both sample-sort paths pass each position to a closure as a `u64` in lexicographic order. The caller can process the results without collecting them.
 
 ```rust
 pub fn build_ext_mem<S, F>(text: &[S], opts: &ExtMemOpts, emit: F) -> io::Result<()>
@@ -41,8 +41,8 @@ pub fn build_in_memory_sample_sort<S, F>(text: &[S], opts: &ExtMemOpts, emit: F)
 where S: Symbol, F: FnMut(u64) -> io::Result<()>;
 ```
 
-- **`build_ext_mem`** — disk-spilling sample-sort; peak RAM `~O(text + n/p)`. The default for genome-scale inputs.
-- **`build_ext_mem_for_positions`** — as above, but only the supplied positions enter the sort (filter out `N`s, spacers, …).
+- **`build_ext_mem`** spills buckets to disk. Each merge loads a full partition, which can hold all selected positions. See [partition sizes and concurrency](/caps-sa/concepts/algorithm/#3-external-memory).
+- **`build_ext_mem_for_positions`** sorts only the supplied positions. Both streaming subset builders retain the input `Vec<u64>` through emission.
 - **`build_in_memory_sample_sort`** — identical streaming interface with RAM-only buckets.
 
 Each has a `_with` variant taking a [`LimitProvider`](#segmented-texts), and a `try_*` variant whose closure returns your own error type `E` (yielding `Result<(), BuildError<E>>`) instead of `io::Error`. For example: `build_ext_mem_with`, `try_build_ext_mem`, `build_ext_mem_for_filter`.

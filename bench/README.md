@@ -171,10 +171,11 @@ The shape:
   cumulative end positions of each segment, `lim_at(p)` is a
   `partition_point` binary search. Two ergonomic constructors:
   `from_lengths(text_len, &[len_0, len_1, …])` and
-  `from_ends(text_len, sorted_ends)`. For a 50 K-junction SA on a
-  6 GB text the storage cost is **400 KB** total — vs the 750 MB
-  a packed bitmap would need, or the 6 extra GB a `u16` text
-  would need.
+  `from_ends(text_len, sorted_ends)`. For 50,000 segments, the original
+  cumulative ends occupy **400 KB**. On a text of 6 billion symbols the
+  current lookup directory adds 91,554 four-byte entries, bringing the
+  total to 766,216 bytes before allocation overhead. For comparison, a
+  packed bitmap would use 750 MB.
 
 Public API surface: every existing entry (`build_ext_mem`,
 `build_in_memory`, the `_for_positions` siblings, and the in-mem-ss
@@ -293,13 +294,11 @@ sizes vary ~2× from random sampling, so this tail-straggler effect
 compounds across the ~256 chunks of the GRCh38 run (`p = 8192`,
 `num_threads = 32`).
 
-Bumping the chunk to `4 × num_threads` gives rayon four partitions
-per thread initially. Fast threads steal from slow ones, smoothing
-the variance. Peak RAM grows by the additional in-flight merged
-partitions — each holds a `Vec<I>` of ~3 MB at human-genome scale
-with `u32` indices, so a chunk of 128 partitions costs ~400 MB
-transient (vs the previous ~100 MB). Well within the budget already
-spent on phase 1.
+Bumping the chunk to `4 × num_threads` allows workers to steal more tasks.
+For 3.1 billion starts evenly divided among 8,192 partitions, each completed
+partition contains about 1.51 MB of `u32` positions. That gives about 48 MB
+for 32 results or 194 MB for 128. These estimates cover position entries
+only. Peak memory also depends on partition sizes and active merges.
 
 Empirical impact (AMD EPYC 9575F / Zen 5):
 
