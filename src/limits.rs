@@ -123,8 +123,8 @@ impl LimitProvider for PlainText {
 ///   ends directly. Useful when the caller already has them — e.g.
 ///   STAR's `chr_start[]` table.
 ///
-/// Both constructors require the segments to cover the whole text
-/// (`sum(lengths) == text_len`, or `ends.last() == Some(text_len)`).
+/// Both constructors require exact coverage of the text. An empty segment
+/// table is valid only for empty text.
 #[derive(Clone, Debug)]
 pub struct SegmentedText {
     n: usize,
@@ -187,11 +187,13 @@ impl SegmentedText {
         let mut ends = Vec::with_capacity(lengths.len());
         let mut cum: u64 = 0;
         for &len in lengths {
-            cum += len as u64;
+            cum = cum
+                .checked_add(len as u64)
+                .expect("SegmentedText::from_lengths: segment lengths overflow u64");
             ends.push(cum);
         }
         assert_eq!(
-            cum as usize, text_len,
+            cum, text_len as u64,
             "SegmentedText::from_lengths: per-segment lengths sum to {cum} but text_len is {text_len}",
         );
         let directory = BoundaryDirectory::build(text_len, &ends);
@@ -203,7 +205,7 @@ impl SegmentedText {
     }
 
     /// Build from sorted, strictly-increasing cumulative end positions.
-    /// `ends.last()` must equal `text_len`.
+    /// The last end must equal `text_len`. An empty table requires empty text.
     pub fn from_ends(text_len: usize, ends: Vec<u64>) -> Self {
         assert!(
             ends.windows(2).all(|w| w[0] < w[1]),
@@ -211,7 +213,7 @@ impl SegmentedText {
         );
         match ends.last() {
             Some(&last) => assert_eq!(
-                last as usize, text_len,
+                last, text_len as u64,
                 "SegmentedText::from_ends: last end ({last}) != text_len ({text_len})",
             ),
             None => assert_eq!(
@@ -358,5 +360,17 @@ mod tests {
         for p in 0..=15 {
             assert_eq!(a.lim_at(p), b.lim_at(p), "p={p}");
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "SegmentedText::from_lengths:")]
+    fn segmented_from_lengths_rejects_wrapped_total() {
+        let _ = SegmentedText::from_lengths(2, &[usize::MAX, 3]);
+    }
+
+    #[test]
+    #[should_panic(expected = "SegmentedText::from_ends: last end")]
+    fn segmented_from_ends_rejects_oversized_last_end() {
+        let _ = SegmentedText::from_ends(2, vec![1u64 << 32, (1u64 << 32) + 2]);
     }
 }
