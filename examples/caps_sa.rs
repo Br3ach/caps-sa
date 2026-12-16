@@ -114,7 +114,8 @@ fn main() -> std::io::Result<()> {
     // sample-sort paths (ext-mem and in-mem-ss) handle the u32/u64
     // dispatch internally and always emit u64; only the plain in-mem
     // merge-sort path needs to be widened/narrowed at this CLI layer.
-    let use_u32 = text.len() <= (u32::MAX as usize) + 1 && !args.ext_mem && !args.in_mem_ss;
+    let use_u32 =
+        u32::try_from(text.len().saturating_sub(1)).is_ok() && !args.ext_mem && !args.in_mem_ss;
     let n_entries: usize;
     let build_elapsed;
     let write_elapsed;

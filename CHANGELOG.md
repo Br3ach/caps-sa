@@ -4,6 +4,11 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ## Unreleased
 
+### Fixed
+
+- Select the index width without overflowing on 32-bit targets.
+- Prevent sample and pivot rank products from overflowing before division.
+
 ### Added
 
 - Opt-in `PackedPrefixSeedPolicy` for seeding external-memory phase-1 sorts
