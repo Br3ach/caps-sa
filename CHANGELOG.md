@@ -6,6 +6,8 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ### Fixed
 
+- Select the index width without overflowing on 32-bit targets.
+- Prevent sample and pivot rank products from overflowing before division.
 - Protect the CLI input when the output refers to the same file.
 - Report missing and malformed numeric CLI options without panicking.
 - Ordered phase-4emission no longer blocks a Rayon worker while a helper

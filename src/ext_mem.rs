@@ -304,6 +304,12 @@ where
     into_io_result(try_build_ext_mem_with(text, lp, opts, emit))
 }
 
+// The last position, rather than the length, must fit. Checking it
+// directly avoids forming 2^32 in a possibly 32-bit usize.
+fn positions_fit_u32(text_len: usize) -> bool {
+    u32::try_from(text_len.saturating_sub(1)).is_ok()
+}
+
 /// Generic-error variant of [`build_ext_mem_with`].
 pub fn try_build_ext_mem_with<S, L, E, F>(
     text: &[S],
@@ -320,7 +326,7 @@ where
     // (n ≤ 2^32), use the narrow record type to halve all the SaLcp
     // bytes — bucket disk I/O, phase-1 records, and the per-partition
     // load in phase 4.
-    if text.len() <= u32::MAX as usize + 1 {
+    if positions_fit_u32(text.len()) {
         build_ext_mem_inner::<S, u32, L, E, F>(
             text,
             PositionSource::Identity(text.len()),
@@ -412,7 +418,7 @@ where
     // We hold a reference to `positions` for the duration of the build;
     // `phase1_sort_sample_spill` copies each chunk out. The Vec is
     // dropped once phase 1 returns.
-    if text.len() <= u32::MAX as usize + 1 {
+    if positions_fit_u32(text.len()) {
         build_ext_mem_inner::<S, u32, L, E, F>(
             text,
             PositionSource::Subset(&positions),
@@ -516,7 +522,7 @@ where
     Pred: Fn(u64) -> bool + Send + Sync,
 {
     let filtered = FilteredSource::new(text.len(), keep);
-    if text.len() <= u32::MAX as usize + 1 {
+    if positions_fit_u32(text.len()) {
         build_ext_mem_inner::<S, u32, L, E, F>(
             text,
             PositionSource::Filtered(filtered),
@@ -694,9 +700,8 @@ fn memo_config(policy: LcpMemoizationPolicy) -> Option<MemoConfig> {
 /// In-memory variant of the sample-sort algorithm used by
 /// [`build_ext_mem`]. Skips all disk I/O at the cost of holding the
 /// (`pos`, `lcp`) records in RAM throughout. Picks `u32` records when
-/// `n ≤ 2³²`, falls back to `u64` otherwise. The caller's `emit`
-/// closure is called once per output position in lex order, just like
-/// in the ext-mem path.
+/// `text.len() ≤ 2³²`, falling back to `u64` otherwise. The callback
+/// receives one position per suffix in the order defined by [`build_ext_mem`].
 pub fn build_in_memory_sample_sort<S, F>(text: &[S], opts: &ExtMemOpts, emit: F) -> io::Result<()>
 where
     S: Symbol,
@@ -746,7 +751,7 @@ where
     L: LimitProvider,
     F: FnMut(u64) -> Result<(), E>,
 {
-    if text.len() <= u32::MAX as usize + 1 {
+    if positions_fit_u32(text.len()) {
         build_in_memory_ss_inner::<S, u32, L, E, F>(
             text,
             PositionSource::Identity(text.len()),
@@ -834,7 +839,7 @@ where
     L: LimitProvider,
     F: FnMut(u64) -> Result<(), E>,
 {
-    if text.len() <= u32::MAX as usize + 1 {
+    if positions_fit_u32(text.len()) {
         build_in_memory_ss_inner::<S, u32, L, E, F>(
             text,
             PositionSource::Subset(&positions),
@@ -1269,6 +1274,16 @@ fn sample_target_total(n: usize, p: usize) -> usize {
     p.saturating_mul(per).clamp(p, n)
 }
 
+// The rank fits because i < parts, but the product can overflow before
+// division, even at ordinary sample counts on 32-bit hosts.
+fn sample_rank(n: usize, i: usize, parts: usize) -> usize {
+    debug_assert!(i < parts);
+    match i.checked_mul(n) {
+        Some(product) => product / parts,
+        None => (i as u128 * n as u128 / parts as u128) as usize,
+    }
+}
+
 /// Pick `count` evenly-spaced elements from a slice. Deterministic, which
 /// keeps the algorithm reproducible without an RNG dependency.
 fn evenly_spaced<T: Copy>(xs: &[T], count: usize) -> Vec<T> {
@@ -1280,10 +1295,9 @@ fn evenly_spaced<T: Copy>(xs: &[T], count: usize) -> Vec<T> {
         return xs.to_vec();
     }
     // Pick indices at positions (i + 0.5) · n / count for i in 0..count,
-    // i.e. evenly-spaced midpoints. Avoids both endpoints — keeps pivots
-    // away from extreme corners of the order.
+    // i.e. the floor of each midpoint. Rounding can select an endpoint.
     (0..count)
-        .map(|i| xs[(2 * i + 1) * n / (2 * count)])
+        .map(|i| xs[sample_rank(n, 2 * i + 1, 2 * count)])
         .collect()
 }
 
@@ -1321,7 +1335,9 @@ where
     );
 
     // p-1 pivots at evenly-spaced ranks across the sorted sample pool.
-    (1..p).map(|j| samples[(j * n_samples) / p]).collect()
+    (1..p)
+        .map(|j| samples[sample_rank(n_samples, j, p)])
+        .collect()
 }
 
 /// Phase 3: walk each subarray *in parallel*, load it into RAM,
@@ -1471,7 +1487,7 @@ where
         dispatch,
     );
 
-    (1..p).map(|i| sample[(i * m / p).min(m - 1)]).collect()
+    (1..p).map(|i| sample[sample_rank(m, i, p)]).collect()
 }
 
 /// Sort each phase-1 subarray and distribute its sorted pieces directly to
@@ -2656,6 +2672,18 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_checks_the_last_position() {
+        assert!(positions_fit_u32(0));
+        assert!(positions_fit_u32(u32::MAX as usize));
+        #[cfg(target_pointer_width = "64")]
+        {
+            let n = 1usize << 32;
+            assert!(positions_fit_u32(n));
+            assert!(!positions_fit_u32(n + 1));
+        }
+    }
+
+    #[test]
     fn ext_mem_empty() {
         let got = ext_mem_sa(b"", 4);
         assert!(got.is_empty());
@@ -2774,6 +2802,47 @@ mod tests {
         })
         .unwrap();
         out
+    }
+
+    #[test]
+    fn sample_ranks_preserve_large_products() {
+        let p = 8192;
+        let n = sample_target_total(1 << 24, p);
+        assert_eq!(n, 548_864);
+        assert_eq!(sample_rank(n, p - 1, p), 548_797);
+        // Force overflow in the intermediate product on every target.
+        assert_eq!(sample_rank(usize::MAX, 2, 3), usize::MAX / 3 * 2);
+        assert_eq!(sample_rank(usize::MAX - 1, 2, 3), usize::MAX / 3 * 2 - 1);
+    }
+
+    #[test]
+    fn sampling_paths_preserve_large_ranks() {
+        // A multiple of the presample block size just above 2^16 makes
+        // every position a sample, but the last products overflow u32.
+        let n = 65_600;
+        let text = vec![[0u8; 0]; n];
+        let lp = PlainText::new(n);
+        let dispatch = LcpDispatch::detect();
+        let positions: Vec<u32> = (0..n as u32).collect();
+        // Choose p so ranks have remainders. Since n = p + 2, the expected
+        // floor(i * n / p) is i + floor(2 * i / p) without a large product.
+        let p = n - 2;
+        let ranks = (1..p).map(|i| (i + 2 * i / p) as u32);
+        let midpoints = evenly_spaced(&positions, p / 2);
+        assert!(midpoints.into_iter().eq(ranks.clone().step_by(2)));
+        let presampled = phase0_presample_pivots::<_, u32, _>(
+            &text,
+            &lp,
+            &PositionSource::Identity(n),
+            p,
+            &ExtMemOpts::default(),
+            dispatch,
+        );
+        let pooled = phase2_select_pivots(&text, &lp, positions, p, usize::MAX, dispatch);
+        // All symbols compare equal, so the shortest suffix sorts first.
+        let expected = ranks.map(|rank| n as u32 - 1 - rank);
+        assert!(presampled.into_iter().eq(expected.clone()));
+        assert!(pooled.into_iter().eq(expected));
     }
 
     #[test]
