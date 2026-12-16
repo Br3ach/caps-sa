@@ -68,17 +68,10 @@ pub struct ExtMemOpts {
     pub subproblem_count: usize,
     /// Directory for temp files. Defaults to [`std::env::temp_dir`].
     pub work_dir: PathBuf,
-    /// Number of physical files backing the final partition buckets. `0`
-    /// (default) picks `rayon::current_num_threads()` —
-    /// the right answer in practice: one writable inode per worker
-    /// keeps kernel-level write contention bounded.
-    ///
-    /// The `p` logical buckets (typically thousands at genome scale) collapse
-    /// onto this pool of anonymous tempfiles via
-    /// `bucket_id % physical_file_count`. Larger values lower kernel
-    /// write contention; smaller values are kinder to networked
-    /// filesystems with high metadata cost. The `CAPS_SA_N_PHYS` env
-    /// var overrides this for one-off benches.
+    /// Maximum number of temporary files backing the partition buckets.
+    /// Zero (the default) requests one file per Rayon worker. A positive
+    /// `CAPS_SA_N_PHYS` overrides this setting. The pool never opens more
+    /// files than there are partitions.
     pub physical_file_count: usize,
     /// Use the bounded ordered phase-4 emitter instead of the default
     /// chunk collect-then-emit path. Standalone callers overlap merging on a
@@ -562,7 +555,13 @@ where
     // The fused phase 1 writes directly to partition buckets, so this path
     // needs only one file pool. The previous subarray pool held a complete
     // spilled copy that phase 3 read and wrote again before the final merge.
-    let n_phys = effective_physical_file_count(opts.physical_file_count);
+    // Bucket IDs are in 0..p. Extra files would never receive a write
+    // and can exhaust the descriptor limit even on tiny inputs.
+    let n_phys = effective_physical_file_count(
+        opts.physical_file_count,
+        read_env_nonzero_usize("CAPS_SA_N_PHYS"),
+        p,
+    );
     let phase3_pool = BucketPool::new(n_phys, &work_dir)?;
 
     profile_log(&format!(
@@ -1134,25 +1133,15 @@ const PHASE1_TARGET_CHUNK: usize = 65_536;
 /// and the number of lock acquisitions bounded.
 const PHASE1_MAX_PARTITIONS: usize = 8192;
 
-/// Resolve [`ExtMemOpts::physical_file_count`] for the current build.
-/// `0` (the default) means "let the runtime decide"; we pick
-/// `rayon::current_num_threads()` so the pool has one inode per
-/// concurrent writer, which empirically matches per-bucket-file wall
-/// time while collapsing thousands of small files into dozens of
-/// large ones. The `CAPS_SA_N_PHYS` env var overrides at the call
-/// site for benchmarks.
-fn effective_physical_file_count(requested: usize) -> usize {
-    if let Some(v) = std::env::var("CAPS_SA_N_PHYS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&v| v >= 1)
-    {
-        return v;
-    }
-    if requested >= 1 {
-        return requested;
-    }
-    rayon::current_num_threads().max(1)
+fn effective_physical_file_count(
+    requested: usize,
+    env_override: Option<NonZeroUsize>,
+    partitions: usize,
+) -> usize {
+    let count = env_override
+        .or_else(|| NonZeroUsize::new(requested))
+        .map_or_else(rayon::current_num_threads, NonZeroUsize::get);
+    count.min(partitions)
 }
 
 fn effective_subproblem_count(n: usize, requested: usize) -> usize {
@@ -2703,6 +2692,17 @@ mod tests {
     fn ext_mem_empty() {
         let got = ext_mem_sa(b"", 4);
         assert!(got.is_empty());
+    }
+
+    #[test]
+    fn physical_file_count_is_capped_at_partition_count() {
+        let large = NonZeroUsize::new(usize::MAX);
+        let small = NonZeroUsize::new(1);
+        assert_eq!(effective_physical_file_count(usize::MAX, None, 1), 1);
+        assert_eq!(effective_physical_file_count(1, large, 3), 3);
+        assert_eq!(effective_physical_file_count(4, small, 3), 1);
+        assert_eq!(effective_physical_file_count(2, None, 4), 2);
+        assert_eq!(effective_physical_file_count(0, None, 1), 1);
     }
 
     #[test]

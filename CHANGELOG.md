@@ -6,6 +6,7 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ### Fixed
 
+- Limit the temporary file pool to the number of partitions.
 - Check segment totals without wrapping or truncating them.
 
 - Reject invalid streaming subset starts before emission, including an

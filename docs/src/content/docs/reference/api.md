@@ -78,7 +78,7 @@ Sample-sort / external-memory tuning. `Default::default()` is tuned for genome-s
 | `max_context` | `usize::MAX` | Suffix-comparison context cap. Equal prefixes that exhaust it use `boundary_order`; `MAX` gives full ordering. |
 | `subproblem_count` | `0` → auto | Number of subarrays `p`. `0` targets ~65,536 selected positions per subarray, clamped to `[rayon workers, 8,192]` and never above `n`. |
 | `work_dir` | `std::env::temp_dir()` | Directory for the temporary bucket files. |
-| `physical_file_count` | `0` → auto | Physical temp files in the bucket pool. `0` picks one per worker; the `p` logical partition buckets collapse onto this pool. |
+| `physical_file_count` | `0` → auto | Requests one file per Rayon worker by default. The pool uses at most one file per partition, including when `CAPS_SA_N_PHYS` overrides the option. |
 | `ordered_phase4_emit` | `false` | Opt into ordered emission. Standalone callers overlap a helper merge of up to `4 × workers` partitions with caller-thread emission. Calls from a Rayon worker merge sub-batches of up to `workers` partitions on that worker's current pool. If a partition merge fails on the worker route, no positions from that sub-batch are emitted. A callback failure on either route may follow an emitted prefix. A standalone merge failure can also follow an already emitted prefix. |
 | `lcp_memoization` | `Disabled` | Optional exact long-LCP reuse. `LcpMemoizationPolicy::geometric()` selects the GRCh38-tuned defaults. |
 
