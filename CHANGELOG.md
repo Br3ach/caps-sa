@@ -6,6 +6,8 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ### Fixed
 
+- Reject invalid streaming subset starts before emission, including an
+  offset equal to the text length, instead of silently narrowing them.
 - Keep final filter words and phase 1 chunks within the logical text.
 - Avoid overflowing merge lookahead for zero-sized symbols.
 - Select the index width without overflowing on 32-bit targets.
