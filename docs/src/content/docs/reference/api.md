@@ -80,12 +80,68 @@ Sample-sort / external-memory tuning. `Default::default()` is tuned for genome-s
 | `work_dir` | `std::env::temp_dir()` | Directory for the temporary bucket files. |
 | `physical_file_count` | `0` → auto | Requests one file per Rayon worker by default. The pool uses at most one file per partition, including when `CAPS_SA_N_PHYS` overrides the option. |
 | `ordered_phase4_emit` | `false` | Opt into ordered emission. Standalone callers overlap a helper merge of up to `4 × workers` partitions with caller-thread emission. Calls from a Rayon worker merge sub-batches of up to `workers` partitions on that worker's current pool. If a partition merge fails on the worker route, no positions from that sub-batch are emitted. A callback failure on either route may follow an emitted prefix. A standalone merge failure can also follow an already emitted prefix. |
+| `packed_prefix_seed` | `Disabled` | Optional fixed-depth packed-key seed for external-memory phase 1. `DenseAlphabetOnly` adds no text-sized copy. |
 | `lcp_memoization` | `Disabled` | Optional exact long-LCP reuse. `LcpMemoizationPolicy::geometric()` selects the GRCh38-tuned defaults. |
 
 `ExtMemOpts` is non-exhaustive. Construct it with `default()` or `from_env()`
 and use its builder methods rather than an external struct literal.
 
 The `CAPS_SA_N_PHYS` environment variable overrides `physical_file_count` for one-off runs.
+
+#### Packed-prefix phase-1 seed
+
+Packed-prefix seeding is an external-memory-only, opt-in acceleration for byte
+texts. The safe mode expects symbols already encoded as the dense range
+`0..alphabet_size`:
+
+```rust
+use caps_sa::{ExtMemOpts, PackedPrefixSeedPolicy};
+
+let opts = ExtMemOpts::default()
+    .packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly);
+```
+
+Each selected suffix receives a segment-bounded `u64` key. The key decides
+order for prefixes that differ within its fixed depth; equal-key groups retain
+the complete LCP merge comparator. The mode requires:
+
+- symbol type exactly `u8`;
+- `max_context == usize::MAX`;
+- a `LimitProvider::boundary_rank()` declaration; and
+- an alphabet with room for one reserved boundary code.
+
+`PlainText` and `SegmentedText` declare `BoundaryRank::ShorterFirst`. A custom
+STAR-compatible provider whose `boundary_order` places an ending suffix above
+a continuing suffix declares `BoundaryRank::LongerFirst`:
+
+```rust
+fn boundary_rank(&self) -> Option<caps_sa::BoundaryRank> {
+    Some(caps_sa::BoundaryRank::LongerFirst)
+}
+```
+
+The sorter uses `boundary_rank()` to check eligibility for packed sorting.
+Both paths require the comparator to keep suffixes sharing any prefix
+up to `max_context` contiguous. The fallback preserves the requested
+order and multiplicity. Equal suffixes may change places.
+
+External builds with explicit positions also fall back at exactly 2^32
+symbols, even for distinct input positions. Overlapping samples can repeat
+the first suffix. Capping comparisons at 2^32 minus one keeps common prefix
+lengths in range. The packed path requires an unbounded context.
+
+For a gapped byte alphabet,
+`PackedPrefixSeedPolicy::remap(max_extra_bytes)` permits an order-preserving
+dense copy only if its exact text-length allocation fits the supplied budget.
+Allocation failure or an insufficient budget falls back to comparison sort.
+Dense inputs avoid the copy under both policies.
+
+Phase 1 additionally holds one `(u64, I)` record per selected suffix in each
+active subarray.
+
+`ExtMemOpts::from_env()` recognizes `CAPS_SA_PACKED_PREFIX_SEED` for the
+dense-only policy and `CAPS_SA_PACKED_PREFIX_REMAP_BYTES` for an explicit
+remap budget. The latter takes precedence when both are set.
 
 ## Traits
 

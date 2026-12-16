@@ -6,7 +6,8 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ### Fixed
 
-- Preserve order and count for repeated starts at 2^32 symbols. Generic
+- Preserve order and count for repeated starts at 2^32 symbols. External
+  explicit-position builds at that length use comparison sorting. Generic
   subsets widen only the prefix arrays when needed.
 - Limit the temporary file pool to the number of partitions.
 - Check segment totals without wrapping or truncating them.
@@ -28,6 +29,15 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ### Added
 
+- Opt-in `PackedPrefixSeedPolicy` for seeding external-memory phase-1 sorts
+  with segment-aware fixed-depth `u64` prefix keys. The default is
+  `Disabled`; `DenseAlphabetOnly` never allocates a second text-sized buffer,
+  while `remap(max_extra_bytes)` explicitly bounds an order-preserving ranked
+  copy for gapped byte alphabets.
+- `LimitProvider::boundary_rank()` and `BoundaryRank` let a provider declare
+  whether segment ends sort below or above real symbols. This semantic
+  capability is separate from the `ExtMemOpts` activation policy and defaults
+  to `None` for custom providers.
 - `Index::MAX_STORED_LCP` lets custom indices declare the largest prefix
   length they can store. Existing implementations default to zero, so
   subset builds may use more memory for `usize` prefix lengths.

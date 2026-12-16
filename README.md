@@ -73,6 +73,32 @@ build_ext_mem(b"banana", &opts, |p| {
 assert_eq!(sa, [5, 3, 1, 0, 4, 2]);
 ```
 
+Byte-valued workloads can optionally seed each external-memory phase-1 sort
+with a fixed-depth packed prefix key. Pre-encoded dense alphabets use no
+text-sized copy:
+
+```rust
+use caps_sa::{ExtMemOpts, PackedPrefixSeedPolicy};
+
+let opts = ExtMemOpts::default()
+    .packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly);
+```
+
+The seed requires unbounded comparisons and a `LimitProvider` whose
+`boundary_rank()` describes how segment ends sort. `PlainText` and
+`SegmentedText` provide the standard shorter-first declaration; custom
+comparators such as STAR's longer-first convention declare their own. Other
+symbol types, finite contexts, unsupported boundary semantics, and ineligible
+alphabets fall back to the comparison sort. External builds with explicit
+positions also use comparison sort at exactly 2^32 symbols. This keeps
+common prefix lengths representable even when sampling repeats a position.
+
+The policy is disabled by default because each active task additionally holds
+one `(u64, I)` key record per selected suffix in its subarray. A gapped byte
+alphabet can use `PackedPrefixSeedPolicy::remap(max_extra_bytes)`, which makes
+the possible text-sized ranked copy explicit and declines it when the budget
+is insufficient.
+
 Inputs with many repeated long contexts can opt into bounded geometric LCP
 memoization during the final partition merges:
 
