@@ -44,8 +44,10 @@ pub use sample_sort::{
 
 /// Trait implemented by integer types usable as suffix array indices.
 ///
-/// Provided for `u32`, `u64`, and `usize`. Callers pick the narrowest type
-/// large enough to address their text.
+/// Provided for `u32`, `u64`, and `usize`. The type must represent every
+/// requested suffix start, including the last position in a full-text
+/// build. Explicit subset sorts use `to_usize` to read offsets and
+/// preserve the original index values.
 pub trait Index:
     Copy
     + Eq
@@ -56,13 +58,17 @@ pub trait Index:
     + std::ops::Add<Output = Self>
     + std::ops::Sub<Output = Self>
 {
+    /// Largest common-prefix length guaranteed to round-trip through this
+    /// index type. Every value from zero through this bound must fit.
+    /// Explicit subsets use `usize` prefix arrays when the comparison
+    /// bound exceeds this value. The conservative default keeps custom
+    /// indices safe without attempting an out-of-range conversion.
+    const MAX_STORED_LCP: usize = 0;
+
     /// Convert from `usize`.
     ///
     /// Current primitive implementations use Rust's `as` casts and
-    /// therefore truncate if the value does not fit. Public constructors
-    /// dispatch to an index width large enough for their generated
-    /// positions; callers that invoke generic internals directly must
-    /// choose an `I` that can represent every position they pass.
+    /// therefore truncate if the value does not fit.
     fn from_usize(v: usize) -> Self;
     /// Convert to `usize`. Lossless for `u32`/`u64`/`usize` on 64-bit targets.
     fn to_usize(self) -> usize;
@@ -73,6 +79,8 @@ pub trait Index:
 macro_rules! impl_index {
     ($t:ty) => {
         impl Index for $t {
+            const MAX_STORED_LCP: usize = <$t>::MAX as usize;
+
             #[inline]
             fn from_usize(v: usize) -> Self {
                 v as $t
@@ -92,3 +100,7 @@ macro_rules! impl_index {
 impl_index!(u32);
 impl_index!(u64);
 impl_index!(usize);
+
+// Exercise the width boundary in tests without allocating a multi-GiB text.
+#[cfg(test)]
+impl_index!(u8);

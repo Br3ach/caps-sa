@@ -87,8 +87,8 @@ impl Default for Opts {
 /// Build the suffix array of `text` in memory and return it.
 ///
 /// Generic over the symbol type `S` (`Ord + Copy`, e.g. `u8`, `u16`, `u32`)
-/// and the index type `I` (`u32`, `u64`, `usize`). Pick the narrowest `I`
-/// that can hold `text.len()`.
+/// and the index type `I` (`u32`, `u64`, `usize`). For nonempty text, `I`
+/// must represent the last suffix start, `text.len() - 1`.
 ///
 /// Produces a *standard lexicographic* suffix array. The "shorter suffix is
 /// smaller when one runs off the end of `text`" tie-break is applied — i.e.
@@ -122,8 +122,13 @@ where
     L: LimitProvider,
 {
     let n = text.len();
+    if n == 0 {
+        return Vec::new();
+    }
     let positions: Vec<I> = (0..n).map(I::from_usize).collect();
-    build_in_memory_for_positions_with(text, positions, lp, opts)
+    // Full-text starts are distinct. Their common prefixes fit whenever
+    // the caller's index type can represent every suffix start.
+    sort_positions::<S, I, L, I>(text, positions, lp, opts.max_context)
 }
 
 /// Sort the caller-supplied `positions` by the lexicographic order of
@@ -140,6 +145,11 @@ where
 /// The suffix at each position is still the slice `text[position..]`;
 /// no positions are dropped from the input. To filter, the caller
 /// constructs `positions` with only the indices they want.
+///
+/// Each position must be in `0..text.len()`. Repeated positions are retained.
+/// On texts longer than 2^32 symbols, a `u32` subset can still have longer
+/// common prefixes than fit in `u32`. Only the prefix arrays widen to `usize`
+/// when needed. The sorter reorders the supplied index values directly.
 pub fn build_in_memory_for_positions<S, I>(text: &[S], positions: Vec<I>) -> Vec<I>
 where
     S: Symbol,
@@ -176,15 +186,36 @@ where
     I: Index,
     L: LimitProvider,
 {
-    let n = positions.len();
-    if n == 0 {
+    if positions.is_empty() {
         return Vec::new();
     }
+    if positions.len() == 1 {
+        return positions;
+    }
 
-    let mut sa: Vec<I> = positions;
+    // Distinct suffixes can match for at most n - 1 symbols. This also
+    // keeps two copies of suffix zero from overflowing at exactly 2^32.
+    // Above that length even distinct u32 starts can share a longer prefix.
+    let cap = opts.max_context.min(text.len().saturating_sub(1));
+    if cap > I::MAX_STORED_LCP {
+        sort_positions::<S, I, L, usize>(text, positions, lp, cap)
+    } else {
+        sort_positions::<S, I, L, I>(text, positions, lp, cap)
+    }
+}
+
+// Store prefix lengths separately so widening them never reconstructs
+// caller-supplied indices from their numeric offsets.
+fn sort_positions<S: Symbol, I: Index, L: LimitProvider, P: Index>(
+    text: &[S],
+    mut sa: Vec<I>,
+    lp: &L,
+    max_ctx: usize,
+) -> Vec<I> {
+    let n = sa.len();
     let mut sa_w: Vec<I> = vec![I::zero(); n];
-    let mut lcp_arr: Vec<I> = vec![I::zero(); n];
-    let mut lcp_w: Vec<I> = vec![I::zero(); n];
+    let mut lcp_arr = vec![P::zero(); n];
+    let mut lcp_w = vec![P::zero(); n];
 
     // Choose the LCP implementation once for the whole build; the captured
     // function pointer travels through the recursion in a register, so the
@@ -198,7 +229,7 @@ where
         &mut sa_w,
         &mut lcp_arr,
         &mut lcp_w,
-        opts.max_context,
+        max_ctx,
         dispatch,
     );
 
@@ -218,19 +249,20 @@ where
 /// Visible to the rest of the crate so the external-memory path can sort
 /// individual subarrays of positions using the same kernel.
 #[allow(clippy::too_many_arguments)] // 4 buffers + text + lp + ctx + dispatch
-pub(crate) fn merge_sort<S, I, L>(
+pub(crate) fn merge_sort<S, I, L, P>(
     text: &[S],
     lp: &L,
     sa: &mut [I],
     sa_w: &mut [I],
-    lcp_arr: &mut [I],
-    lcp_w: &mut [I],
+    lcp_arr: &mut [P],
+    lcp_w: &mut [P],
     max_ctx: usize,
     dispatch: LcpDispatch,
 ) where
     S: Symbol,
     I: Index,
     L: LimitProvider,
+    P: Index,
 {
     let n = sa.len();
     debug_assert_eq!(sa_w.len(), n);
@@ -239,7 +271,7 @@ pub(crate) fn merge_sort<S, I, L>(
 
     if n <= 1 {
         if n == 1 {
-            lcp_arr[0] = I::zero();
+            lcp_arr[0] = P::zero();
         }
         return;
     }
@@ -416,8 +448,8 @@ macro_rules! merge_body {
         // label the stream we last output from as `A`, and the other as `B`.
         let mut arr_a: &[I] = $x;
         let mut arr_b: &[I] = $y;
-        let mut lcp_a: &[I] = $lcp_x;
-        let mut lcp_b: &[I] = $lcp_y;
+        let mut lcp_a = $lcp_x;
+        let mut lcp_b = $lcp_y;
         let mut len_a = len_x;
         let mut len_b = len_y;
         let mut i_a: usize = 0;
@@ -483,12 +515,12 @@ macro_rules! merge_body {
 
             if output_a {
                 $z[k] = arr_a[i_a];
-                $lcp_z[k] = I::from_usize(lcp_for_output);
+                $lcp_z[k] = Index::from_usize(lcp_for_output);
                 i_a += 1;
                 lim_a_cache = None;
             } else {
                 $z[k] = arr_b[i_b];
-                $lcp_z[k] = I::from_usize(lcp_for_output);
+                $lcp_z[k] = Index::from_usize(lcp_for_output);
                 i_b += 1;
                 lim_b_cache = None;
                 std::mem::swap(&mut arr_a, &mut arr_b);
@@ -507,21 +539,22 @@ macro_rules! merge_body {
 }
 
 #[allow(clippy::too_many_arguments)] // CaPS-SA's merge takes 5 buffers + text + lp + ctx + dispatch
-pub(crate) fn merge<S, I, L>(
+pub(crate) fn merge<S, I, L, P>(
     text: &[S],
     lp: &L,
     x: &[I],
     y: &[I],
-    lcp_x: &[I],
-    lcp_y: &[I],
+    lcp_x: &[P],
+    lcp_y: &[P],
     z: &mut [I],
-    lcp_z: &mut [I],
+    lcp_z: &mut [P],
     max_ctx: usize,
     dispatch: LcpDispatch,
 ) where
     S: Symbol,
     I: Index,
     L: LimitProvider,
+    P: Index,
 {
     merge_body!(direct; text, lp, x, y, lcp_x, lcp_y, z, lcp_z, max_ctx, dispatch);
 }
@@ -616,13 +649,13 @@ pub(crate) fn merge_memoized_training_profiled<S, I, L>(
 
 #[inline]
 #[allow(clippy::too_many_arguments)] // drain handles both source streams via labelled args
-fn drain<I: Index>(
+fn drain<I: Index, P: Index>(
     arr: &[I],
-    lcp_src: &[I],
+    lcp_src: &[P],
     mut i: usize,
     len: usize,
     z: &mut [I],
-    lcp_z: &mut [I],
+    lcp_z: &mut [P],
     k: &mut usize,
     boundary_m: usize,
 ) {
@@ -630,7 +663,7 @@ fn drain<I: Index>(
     while i < len {
         z[*k] = arr[i];
         lcp_z[*k] = if first {
-            I::from_usize(boundary_m)
+            P::from_usize(boundary_m)
         } else {
             lcp_src[i]
         };
@@ -797,6 +830,13 @@ mod tests {
     fn empty_text() {
         let sa: Vec<u32> = build_in_memory::<u8, u32>(&[]);
         assert!(sa.is_empty());
+    }
+
+    #[test]
+    fn empty_subset_releases_reserved_storage() {
+        let positions = Vec::<u32>::with_capacity(64);
+        let sa = build_in_memory_for_positions(b"banana", positions);
+        assert_eq!(sa.capacity(), 0);
     }
 
     #[test]
@@ -990,6 +1030,80 @@ mod tests {
         let sa =
             build_in_memory_for_positions_with(&text, positions.clone(), &lp, &Opts::default());
         assert_segmented_sa_valid(&text, lengths, &positions, &sa);
+    }
+
+    // Index width and common-prefix bounds.
+    use std::num::Wrapping;
+
+    // The high bit is a caller tag, not part of the numeric offset.
+    impl Index for Wrapping<u8> {
+        fn from_usize(v: usize) -> Self {
+            assert!(v < 128);
+            Wrapping(v as u8)
+        }
+        fn to_usize(self) -> usize {
+            usize::from(self.0 & 0x7f)
+        }
+        fn zero() -> Self {
+            Wrapping(0)
+        }
+    }
+
+    #[test]
+    fn wide_prefix_sort_preserves_custom_index_values() {
+        let text = [0u8; 257];
+        let starts = vec![Wrapping(0x80u8), Wrapping(1)];
+        assert_eq!(
+            build_in_memory_for_positions(&text, starts),
+            [Wrapping(1), Wrapping(0x80)]
+        );
+    }
+
+    #[test]
+    fn wide_prefix_sort_honors_the_requested_context() {
+        // Starts 0 and 1 agree for 256 bytes. Storing that length as zero
+        // puts start 2 between them in the final merge.
+        let mut text = [0u8; 258];
+        text[257] = 1;
+        let starts = vec![2u8, 0, 1];
+        // At 256 the sorter needs wide storage but must still stop before
+        // the mismatch between starts 0 and 1.
+        for (max_context, expected) in [(255, [2, 1, 0]), (256, [1, 0, 2]), (257, [0, 1, 2])] {
+            let opts = Opts { max_context };
+            assert_eq!(
+                build_in_memory_for_positions_with_opts(&text, starts.clone(), &opts),
+                expected
+            );
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn narrow_positions_can_have_wide_common_prefixes() {
+        let n = (1usize << 32) + 1;
+        let text = vec![[0u8; 0]; n];
+        let lp = StarConvention {
+            inner: SegmentedText::from_ends(n, vec![n as u64]),
+        };
+        for max_context in [u32::MAX as usize, n - 1, usize::MAX] {
+            let opts = Opts { max_context };
+            for input in [vec![2u32, 0, 1], vec![2, 1, 1], vec![1, 0, 0]] {
+                let mut expected = input.clone();
+                expected.sort_unstable();
+                assert_eq!(
+                    build_in_memory_for_positions_with(&text, input, &lp, &opts),
+                    expected
+                );
+            }
+        }
+
+        // Equal segmented suffixes should retain the same tie order as
+        // the ordinary wide merge, even when the input offsets are narrow.
+        let segments = SegmentedText::from_ends(n, vec![1, 2, n as u64]);
+        let opts = Opts::default();
+        let narrow = build_in_memory_for_positions_with(&text, vec![0u32, 1], &segments, &opts);
+        let wide = build_in_memory_for_positions_with(&text, vec![0u64, 1], &segments, &opts);
+        assert!(narrow.into_iter().map(u64::from).eq(wide));
     }
 
     // ---- STAR-convention boundary_order tests ----
