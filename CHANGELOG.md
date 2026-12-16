@@ -4,6 +4,11 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ## Unreleased
 
+### Fixed
+
+- Keep final filter words and phase 1 chunks within the logical text.
+- Avoid overflowing merge lookahead for zero-sized symbols.
+
 ### Added
 
 - Opt-in `PackedPrefixSeedPolicy` for seeding external-memory phase-1 sorts

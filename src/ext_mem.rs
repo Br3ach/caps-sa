@@ -936,6 +936,12 @@ struct FilteredSource {
     cumsum: Vec<u64>,
 }
 
+// The final word may end at usize::MAX. Subtract its known valid base
+// instead of rounding that end up to a multiple of 64.
+fn filtered_word_bits(text_len: usize, word_idx: usize) -> usize {
+    (text_len - word_idx * 64).min(64)
+}
+
 impl FilteredSource {
     /// Build a [`FilteredSource`] by walking the predicate once over
     /// `0..text_len` to fill the bitmap, then accumulating per-block
@@ -959,7 +965,7 @@ impl FilteredSource {
             .map(|w| {
                 let mut word: u64 = 0;
                 let base = (w as u64) * 64;
-                let limit = ((w + 1) * 64).min(text_len) - w * 64;
+                let limit = filtered_word_bits(text_len, w);
                 for b in 0..limit {
                     if keep(base + b as u64) {
                         word |= 1u64 << b;
@@ -1177,14 +1183,21 @@ fn effective_subproblem_count(n: usize, requested: usize) -> usize {
     raw.clamp(1, n)
 }
 
-/// Phase 1: sort each subarray in parallel, sample from it, and spill
-/// `(position, lcp)` records to its own [`ExtMemBucket`].
+// Both phase-1 paths use the same bounds. The last rounded-up endpoint can
+// exceed usize::MAX even though every position in 0..n is representable.
+fn chunk_bounds(n: usize, chunk_size: usize, i: usize) -> (usize, usize) {
+    let start = i.saturating_mul(chunk_size).min(n);
+    (start, start.saturating_add(chunk_size).min(n))
+}
+
+/// Phase 1: sort each subarray in parallel, sample from it, and keep
+/// its `(position, lcp)` records in a separate in-memory bucket.
 ///
 /// One Rayon task per subarray. When `p` provides at least one outer task per
-/// worker (including every auto-picked build), the sort recursion stays local
-/// to that task, avoiding nested scheduler work and preventing a worker from
-/// retaining one subarray's scratch while stealing another outer task. An
-/// explicit smaller `p` retains recursive parallelism. With auto `p` (target
+/// worker, the sort recursion stays local to that task, avoiding nested
+/// scheduler work and preventing a worker from retaining one subarray's
+/// scratch while stealing another outer task. Smaller values of `p`
+/// retain recursive parallelism. With auto `p` (target
 /// chunk ~64 K records until the 8,192 cap binds), peak scratch is bounded by
 /// the number of workers rather than the number of subarrays.
 #[allow(clippy::too_many_arguments)]
@@ -1213,8 +1226,7 @@ where
     let per_subarray: Vec<(B, Vec<I>)> = (0..p)
         .into_par_iter()
         .map(|i| {
-            let start = (i * chunk_size).min(n);
-            let end = ((i + 1) * chunk_size).min(n);
+            let (start, end) = chunk_bounds(n, chunk_size, i);
             let len = end - start;
 
             let mut bucket = mk_bucket(i);
@@ -1552,8 +1564,7 @@ where
     }
 
     (0..p).into_par_iter().try_for_each(|i| -> io::Result<()> {
-        let start = (i * chunk_size).min(n);
-        let end = ((i + 1) * chunk_size).min(n);
+        let (start, end) = chunk_bounds(n, chunk_size, i);
         let len = end - start;
         if len == 0 {
             return Ok(());
@@ -2825,6 +2836,21 @@ mod tests {
         })
         .unwrap();
         out
+    }
+
+    #[test]
+    fn last_filter_word_and_phase1_chunk_stay_in_range() {
+        let n = usize::MAX;
+        let last_word = n / 64;
+        assert_eq!(filtered_word_bits(n, last_word), n % 64);
+        assert_eq!(filtered_word_bits(n, last_word - 1), 64);
+
+        for p in [2, 8192] {
+            let size = n.div_ceil(p);
+            assert_eq!(chunk_bounds(n, size, 0), (0, size));
+            assert_eq!(chunk_bounds(n, size, p - 1), ((p - 1) * size, n));
+            assert_eq!(chunk_bounds(n, size, p), (n, n));
+        }
     }
 
     #[test]
