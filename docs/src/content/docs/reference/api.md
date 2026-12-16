@@ -22,7 +22,7 @@ where S: Symbol, I: Index;
 
 - **`build_in_memory`** — parallel merge-sort; the simplest entry point. Pick `I` (`u32`/`u64`/`usize`) large enough to address `text`.
 - **`build_in_memory_with_opts`** — same, with an [`Opts`](#opts) for tuning.
-- **`build_in_memory_for_positions`** — sort only the supplied `positions`; the returned vector is those positions in lexicographic order.
+- **`build_in_memory_for_positions`** sorts the supplied starts in `0..text.len()` and retains duplicates. The output uses the input index type. For example, on a text longer than 2^32 symbols, two small `u32` starts can share more than `u32::MAX` symbols. If the prefix bound exceeds the index range, only the two prefix arrays widen to `usize`. For `u32` positions on a 64-bit target this increases the four arrays from 16 to 24 bytes per selected start.
 
 ## Streaming builders
 
@@ -120,8 +120,15 @@ fn boundary_rank(&self) -> Option<caps_sa::BoundaryRank> {
 }
 ```
 
-`boundary_rank()` describes comparator semantics; it does not activate the
-optimization. Unsupported builds fall back without changing output.
+The sorter uses `boundary_rank()` to check eligibility for packed sorting.
+Both paths require the comparator to keep suffixes sharing any prefix
+up to `max_context` contiguous. The fallback preserves the requested
+order and multiplicity. Equal suffixes may change places.
+
+External builds with explicit positions also fall back at exactly 2^32
+symbols, even for distinct input positions. Overlapping samples can repeat
+the first suffix. Capping comparisons at 2^32 minus one keeps common prefix
+lengths in range. The packed path requires an unbounded context.
 
 For a gapped byte alphabet,
 `PackedPrefixSeedPolicy::remap(max_extra_bytes)` permits an order-preserving
@@ -192,10 +199,17 @@ caps-sa is generic over the symbol width; the same byte-level SIMD LCP routine s
 
 ### `Index`
 
-The SA index width. Pick the narrowest type that can address your text.
+For full-text construction, choose an index type that can represent the
+last suffix start. For explicit subsets, every selected start must fit.
+The generic subset builder compares the smaller of `max_context` and
+`text.len().saturating_sub(1)` with `Index::MAX_STORED_LCP`. A custom index
+can specify the largest prefix length it can store without loss. The
+default of zero selects `usize` prefix arrays for nonzero bounds. The
+sorter reorders the original index values, including any caller metadata.
 
 ```rust
 pub trait Index: Copy + Eq + Ord + Send + Sync + /* … */ {
+    const MAX_STORED_LCP: usize = 0;
     fn from_usize(v: usize) -> Self;
     fn to_usize(self) -> usize;
     fn zero() -> Self;

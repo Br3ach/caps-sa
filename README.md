@@ -89,7 +89,9 @@ The seed requires unbounded comparisons and a `LimitProvider` whose
 `SegmentedText` provide the standard shorter-first declaration; custom
 comparators such as STAR's longer-first convention declare their own. Other
 symbol types, finite contexts, unsupported boundary semantics, and ineligible
-alphabets fall back to the comparison sort.
+alphabets fall back to the comparison sort. External builds with explicit
+positions also use comparison sort at exactly 2^32 symbols. This keeps
+common prefix lengths representable even when sampling repeats a position.
 
 The policy is disabled by default because each active task additionally holds
 one `(u64, I)` key record per selected suffix in its subarray. A gapped byte

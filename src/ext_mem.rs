@@ -413,6 +413,19 @@ where
     ))
 }
 
+// Only at 2^32 symbols can the automatic record width hold every start
+// but not a full-length LCP. Distinct suffixes match for at most n - 1
+// symbols. Use that bound for repeated starts, including overlapping
+// presamples. A finite context also prevents uncapped packed-run sorts.
+fn subset_opts(text_len: usize, opts: &ExtMemOpts) -> std::borrow::Cow<'_, ExtMemOpts> {
+    let max = u32::MAX as usize;
+    if text_len.checked_sub(1) == Some(max) && opts.max_context > max {
+        std::borrow::Cow::Owned(opts.clone().max_context(max))
+    } else {
+        std::borrow::Cow::Borrowed(opts)
+    }
+}
+
 /// Generic-error variant of [`build_ext_mem_for_positions_with`].
 pub fn try_build_ext_mem_for_positions_with<S, L, E, F>(
     text: &[S],
@@ -434,7 +447,7 @@ where
             text,
             PositionSource::Subset(&positions),
             lp,
-            opts,
+            &subset_opts(text.len(), opts),
             emit,
         )
     } else {
@@ -856,7 +869,7 @@ where
             text,
             PositionSource::Subset(&positions),
             lp,
-            opts,
+            &subset_opts(text.len(), opts),
             emit,
         )
     } else {
@@ -2557,6 +2570,16 @@ mod tests {
             ExtMemOpts::default().packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly);
         assert!(packed_prefix_seed_params(&signed, &lp, &enabled).is_none());
 
+        #[cfg(target_pointer_width = "64")]
+        {
+            // Exercise the eligibility check without allocating a 4 GiB text.
+            let bounded = subset_opts(1usize << 32, &enabled);
+            assert!(packed_prefix_seed_params(&text, &lp, &bounded).is_none());
+            assert!(
+                packed_prefix_seed_params(&text, &PlainText::new(text.len()), &enabled).is_some()
+            );
+        }
+
         struct NoRank(usize);
         impl LimitProvider for NoRank {
             fn lim_at(&self, p: usize) -> usize {
@@ -2725,6 +2748,81 @@ mod tests {
         })
         .unwrap();
         out
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn subset_context_preserves_other_lengths_and_smaller_limits() {
+        let n = 1usize << 32;
+        let opts = ExtMemOpts::default();
+        assert_eq!(subset_opts(n - 1, &opts).max_context, usize::MAX);
+        assert_eq!(subset_opts(n + 1, &opts).max_context, usize::MAX);
+        assert_eq!(subset_opts(n, &opts).max_context, n - 1);
+        assert_eq!(subset_opts(n, &opts.max_context(3)).max_context, 3);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn duplicate_full_length_suffix_preserves_order_and_count() {
+        // Zero-sized symbols exercise the real length without a 4 GiB allocation.
+        // Longer suffixes sort first, so both copies of zero must precede one.
+        struct LongerFirst(usize);
+        impl LimitProvider for LongerFirst {
+            fn lim_at(&self, p: usize) -> usize {
+                self.0 - p
+            }
+            fn boundary_order(&self, _: usize, a: usize, _: usize, b: usize) -> Ordering {
+                b.cmp(&a)
+            }
+        }
+
+        let text = vec![[0u8; 0]; 1usize << 32];
+        let lp = LongerFirst(text.len());
+        let sorted = sample_sort::build_in_memory_for_positions_with(
+            &text,
+            vec![1u32, 0, 0],
+            &lp,
+            &sample_sort::Opts::default(),
+        );
+        assert_eq!(sorted, [0, 0, 1]);
+
+        // The blocks at 0..64 and 32..65 sample the single zero twice.
+        let mut positions: Vec<u64> = (0..65).collect();
+        positions.swap(0, 48);
+        let pivots = phase0_presample_pivots::<_, u32, _>(
+            &text,
+            &lp,
+            &PositionSource::Subset(&positions),
+            65,
+            &subset_opts(text.len(), &ExtMemOpts::default()),
+            LcpDispatch::detect(),
+        );
+        assert_eq!(pivots.len(), 64);
+        assert!(pivots.is_sorted());
+
+        let dir = tempdir().unwrap();
+        for parts in [1, 3] {
+            // One partition exercises the local merge. Three also exercise
+            // pivot selection from the pooled in-memory samples.
+            let opts = ExtMemOpts::default()
+                .work_dir(dir.path())
+                .physical_file_count(1)
+                .subproblem_count(parts);
+            let mut out = Vec::new();
+            build_ext_mem_for_positions_with(&text, vec![1, 0, 0], &lp, &opts, |p| {
+                out.push(p);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(out, [0, 0, 1]);
+            out.clear();
+            build_in_memory_sample_sort_for_positions_with(&text, vec![1, 0, 0], &lp, &opts, |p| {
+                out.push(p);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(out, [0, 0, 1]);
+        }
     }
 
     #[test]
