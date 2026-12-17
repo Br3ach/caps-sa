@@ -49,6 +49,9 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
   phase-1 sorts. Without this opt-in, `lcp_memoization` still affects only
   phase 4. Packed groups share a table that allocates on first insertion.
   The activation threshold still applies only to phase 4.
+- Reserve space for run boundaries before external phase 1 workers take
+  bucket locks, even with memoization disabled. The initial requests
+  share a 256 MiB budget. The vectors can still grow as needed.
 
 ## [v0.7.0](https://github.com/COMBINE-lab/caps-sa/releases/tag/v0.7.0) — 2026-08-13
 
