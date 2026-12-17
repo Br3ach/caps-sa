@@ -1,8 +1,8 @@
 //! Suffix comparison primitives over a generic text.
 //!
 //! Mirrors CaPS-SA's `Suffix_Array::LCP` family (see `include/Suffix_Array.hpp`
-//! and `include/Genomic_Text.hpp`). Performance-critical callers (the
-//! merge-sort and cascade-merge inner loops) construct a [`LcpDispatch`]
+//! and `include/Genomic_Text.hpp`). External phase 1 selects its own
+//! comparison routine. In-memory builders construct a [`LcpDispatch`]
 //! **once** at the top of the SA build and pass it through. The dispatch
 //! holds a function pointer chosen by [`is_x86_feature_detected!`] /
 //! [`is_aarch64_feature_detected!`] at construction time, so the hot path
@@ -100,9 +100,22 @@ pub struct LcpDispatch {
 type LcpBytesFn = unsafe fn(&[u8], usize, usize, usize) -> usize;
 
 impl LcpDispatch {
+    // In the external phase 1 sort, the scalar tail's code placement
+    // affected cycle counts on Zen 5. Using the same mask in phase 4
+    // cost more on ruSTAR. Select once per phase, outside the LCP loop.
+    pub(crate) fn for_sort() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+            return Self {
+                lcp_bytes_fn: lcp_bytes_avx512::<true>,
+            };
+        }
+        Self::detect()
+    }
+
     /// Detect the best LCP implementation for this CPU. Cheap (a couple
     /// of `is_*_feature_detected!` checks) but does still touch the
-    /// feature-detection cache, so call it **once** per top-level build.
+    /// feature-detection cache, so reuse the result across comparisons.
     pub fn detect() -> Self {
         Self {
             lcp_bytes_fn: pick_lcp_bytes_impl(),
@@ -254,7 +267,7 @@ fn pick_lcp_bytes_impl() -> LcpBytesFn {
         // Both `f` (foundation) and `bw` (byte/word ops, for the
         // `_mm512_cmpeq_epi8_mask` we use) are required.
         if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
-            return lcp_bytes_avx512;
+            return lcp_bytes_avx512::<false>;
         }
         if std::is_x86_feature_detected!("avx2") {
             return lcp_bytes_avx2;
@@ -281,17 +294,18 @@ unsafe fn lcp_bytes_scalar(text: &[u8], p: usize, q: usize, max_ctx: usize) -> u
 /// register (no movemask round-trip), and `(!mask).trailing_zeros()`
 /// gives the first differing byte.
 ///
-/// The function leads with a single 32-byte AVX2 step. This keeps the
-/// short-LCP regime (random DNA, where every call typically resolves
-/// in the first ≤16 bytes) at AVX2's per-call cost — a 64-byte load +
-/// ZMM register usage on a call that exits inside the first 32 bytes
-/// is wasted work. Once we've established the LCP exceeds 32 bytes we
-/// switch to the 64-byte stride for the rest of the comparison, which
-/// is the regime the upstream genome bench (and this function's
-/// reason for existing) actually hits.
+/// When at least 32 bytes are available, an AVX2 comparison resolves
+/// early mismatches before the 64-byte loop. Shorter inputs go straight
+/// to the tail. The masked variant handles even a single remaining byte
+/// with a masked AVX-512 load.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn lcp_bytes_avx512(text: &[u8], p: usize, q: usize, max_ctx: usize) -> usize {
+unsafe fn lcp_bytes_avx512<const MASKED: bool>(
+    text: &[u8],
+    p: usize,
+    q: usize,
+    max_ctx: usize,
+) -> usize {
     use std::arch::x86_64::{
         __m256i, __m512i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
         _mm512_cmpeq_epi8_mask, _mm512_loadu_si512,
@@ -336,6 +350,21 @@ unsafe fn lcp_bytes_avx512(text: &[u8], p: usize, q: usize, max_ctx: usize) -> u
             return i + (!mask).trailing_zeros() as usize;
         }
         i += 64;
+    }
+    if MASKED {
+        use std::arch::x86_64::_mm512_maskz_loadu_epi8;
+        // Compare the remaining 1..=63 bytes without a byte-at-a-time loop.
+        // Avoid forming a pointer from an out-of-range offset when lim is zero.
+        if i == lim {
+            return lim;
+        }
+        let active = (1u64 << (lim - i)) - 1;
+        // SAFETY: lim bounds both suffixes. Only active lanes read memory.
+        // Inactive lanes are zero on both sides and therefore compare equal.
+        let va = unsafe { _mm512_maskz_loadu_epi8(active, ptr.add(p + i).cast()) };
+        let vb = unsafe { _mm512_maskz_loadu_epi8(active, ptr.add(q + i).cast()) };
+        let diff = !_mm512_cmpeq_epi8_mask(va, vb);
+        return (i + diff.trailing_zeros() as usize).min(lim);
     }
     // 32-byte tail: covers the case where the residue past the 64-byte
     // loop is between 32 and 63 bytes.
@@ -638,5 +667,31 @@ mod tests {
                 assert_eq!(got, want, "u64 p={p} q={q} n={n}");
             }
         }
+    }
+
+    #[test]
+    fn phase1_tail_respects_both_suffixes_and_context() {
+        let sort = LcpDispatch::for_sort();
+        let merge = LcpDispatch::detect();
+        let mut text = [42u8; 384];
+        for len in 0..=160 {
+            let q = text.len() - len;
+            for equal in 0..=len {
+                if equal < len {
+                    text[q + equal] = 7;
+                }
+                for cap in [equal / 2, equal, len, usize::MAX] {
+                    let expected = equal.min(cap);
+                    for dispatch in [sort, merge] {
+                        assert_eq!(dispatch.lcp(&text, 0, q, cap), expected);
+                        assert_eq!(dispatch.lcp(&text, q, 0, cap), expected);
+                    }
+                }
+                if equal < len {
+                    text[q + equal] = 42;
+                }
+            }
+        }
+        assert_eq!(sort.lcp(&text, usize::MAX, 0, usize::MAX), 0);
     }
 }

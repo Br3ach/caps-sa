@@ -81,7 +81,7 @@ export const installCode = `<span class="comment"># Library · add to your crate
       <div class="n">03</div>
       <div>
         <h3>LCP-enhanced merge</h3>
-        <p>Carried LCP arrays decide most merge comparisons in <code>O(1)</code>, with a SIMD LCP fast path (AVX-512BW → AVX2 → NEON → scalar) selected once per build.</p>
+        <p>Carried LCP arrays decide most merge comparisons in <code>O(1)</code>, with a SIMD LCP fast path (AVX-512BW → AVX2 → NEON → scalar) selected outside the comparison loop.</p>
       </div>
     </div>
     <div class="capssa-feat">

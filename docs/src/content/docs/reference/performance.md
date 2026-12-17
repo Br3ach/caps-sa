@@ -104,7 +104,7 @@ On that historical GRCh38 input (32 threads, AMD EPYC 9575F), caps-sa was
 
 ## The LCP kernel
 
-Suffix comparison is the hot loop, and its cost is dominated by computing the longest common prefix of two suffixes. caps-sa selects one SIMD LCP backend per build — **AVX-512BW hybrid → AVX2 → NEON → scalar** — and threads it through the merge as a function pointer, so there is no per-comparison feature-detection overhead.
+Suffix comparison is the hot loop, and its cost is dominated by computing the longest common prefix of two suffixes. CaPS-SA selects the LCP routine outside the comparison loop (AVX-512BW hybrid → AVX2 → NEON → scalar). On AVX-512BW CPUs, only external phase 1 uses masked loads for short tails. This choice is independent of memoization.
 
 A single byte-level SIMD compare serves every symbol width through a byte-view dispatch. On a Zen 5 host, a 1 M-symbol long-LCP microbenchmark drops from **~200 ms scalar to 4–29 ms SIMD**:
 
