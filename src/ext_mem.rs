@@ -92,9 +92,11 @@ pub struct ExtMemOpts {
     /// into [`PackedPrefixSeedPolicy::DenseAlphabetOnly`] without allocating a
     /// second text-sized buffer.
     pub packed_prefix_seed: PackedPrefixSeedPolicy,
-    /// Policy for reusing exact long-LCP intervals during phase-4 partition
-    /// merges. Disabled by default; callers with long repeated contexts can
-    /// opt into [`LcpMemoizationPolicy::Geometric`].
+    /// Also apply the selected geometric policy to task-local external
+    /// phase-1 final merges. Disabled by default. Independent of packing.
+    pub phase1_memoization: bool,
+    /// Policy for reusing exact LCP intervals in phase-4 partition merges.
+    /// Disabled by default. See [`Self::phase1_memoization`] for phase 1.
     pub lcp_memoization: LcpMemoizationPolicy,
     // Diagnostic-only implementation detail selected by `from_env()`. It is
     // intentionally not public API: counters are emitted to the profiling log
@@ -111,6 +113,7 @@ impl Default for ExtMemOpts {
             physical_file_count: 0,
             ordered_phase4_emit: false,
             packed_prefix_seed: PackedPrefixSeedPolicy::Disabled,
+            phase1_memoization: false,
             lcp_memoization: LcpMemoizationPolicy::Disabled,
             collect_lcp_memoization_stats: false,
         }
@@ -139,12 +142,13 @@ impl ExtMemOpts {
     ///   dense byte alphabet
     /// - `CAPS_SA_PACKED_PREFIX_REMAP_BYTES`: packed phase-1 keys with this
     ///   maximum ranked-text allocation
-    /// - `CAPS_SA_GEOMETRIC_MEMO=1|true|yes|on`: geometric LCP memoization
+    /// - `CAPS_SA_GEOMETRIC_MEMO=1|true|yes|on`: phase-4 geometric LCP memoization
+    /// - `CAPS_SA_PHASE1_MEMO=1|true|yes|on`: extend that policy to external phase 1
     /// - `CAPS_SA_MEMO_PROBE`: ordinary symbols compared before table lookup
     /// - `CAPS_SA_MEMO_MIN_LCP`: minimum exact LCP admitted to the table
-    /// - `CAPS_SA_MEMO_ACTIVATE_ENTRIES`: entries learned before table lookup
-    /// - `CAPS_SA_MEMO_CAPACITY`: maximum entries per partition table
-    /// - `CAPS_SA_MEMO_STATS=1|true|yes|on`: detailed memoization counters
+    /// - `CAPS_SA_MEMO_ACTIVATE_ENTRIES`: entries learned before phase-4 lookup
+    /// - `CAPS_SA_MEMO_CAPACITY`: maximum entries per table
+    /// - `CAPS_SA_MEMO_STATS=1|true|yes|on`: detailed phase-4 memoization counters
     ///
     /// Invalid numeric overrides are ignored. Zero-valued count and
     /// memoization overrides preserve their defaults; a zero remap budget is
@@ -175,6 +179,7 @@ impl ExtMemOpts {
         } else if read_env_bool("CAPS_SA_PACKED_PREFIX_SEED") {
             opts.packed_prefix_seed = PackedPrefixSeedPolicy::DenseAlphabetOnly;
         }
+        opts.phase1_memoization = read_env_bool("CAPS_SA_PHASE1_MEMO");
         if read_env_bool("CAPS_SA_GEOMETRIC_MEMO") {
             let mut config = GeometricMemoizationConfig::default();
             if let Some(v) = read_env_nonzero_usize("CAPS_SA_MEMO_PROBE") {
@@ -228,6 +233,13 @@ impl ExtMemOpts {
     /// Builder-style setter for [`Self::packed_prefix_seed`].
     pub fn packed_prefix_seed(mut self, packed_prefix_seed: PackedPrefixSeedPolicy) -> Self {
         self.packed_prefix_seed = packed_prefix_seed;
+        self
+    }
+
+    /// Also apply [`Self::lcp_memoization`] to external phase 1.
+    /// Has no effect when the selected policy is disabled.
+    pub fn phase1_memoization(mut self, enabled: bool) -> Self {
+        self.phase1_memoization = enabled;
         self
     }
 
@@ -676,6 +688,8 @@ where
     // Same rationale as in `build_ext_mem_inner` — drop the source
     // as soon as phase 1's `fill_chunk` calls have stopped.
     drop(source);
+    // In-memory phase 2 pools samples from all chunks. It uses the same
+    // context limit as distribution and never sees an external chunk's memo.
     let pivots = phase2_select_pivots::<S, I, L>(text, lp, samples, p, opts.max_context, dispatch);
     let mut partition_buckets = phase3_distribute::<S, I, L, _, _>(
         text,
@@ -1564,8 +1578,26 @@ where
         let mut sa_w = vec![I::zero(); len];
         let mut lcp_arr = vec![I::zero(); len];
         let mut lcp_w = vec![I::zero(); len];
-        if let Some((packer, rank)) = packed_seed.as_ref() {
-            crate::pack::seed_subarray(
+        // Keep one distribution worker for both modes (see sort_reusing).
+        // With fewer chunks than workers, retain nested Rayon parallelism.
+        // A failed packing eligibility check still permits task-local reuse.
+        if opts.phase1_memoization
+            && task_local_sort
+            && opts.lcp_memoization != LcpMemoizationPolicy::Disabled
+        {
+            sort_reusing(
+                text,
+                lp,
+                &packed_seed,
+                &mut sa,
+                &mut sa_w,
+                &mut lcp_arr,
+                &mut lcp_w,
+                opts,
+                dispatch,
+            );
+        } else if let Some((packer, rank)) = packed_seed.as_ref() {
+            crate::pack::seed_subarray::<_, _, _, false>(
                 text,
                 lp,
                 packer,
@@ -1576,7 +1608,10 @@ where
                 &mut lcp_w,
                 dispatch,
                 task_local_sort,
+                None,
             );
+            #[cfg(test)]
+            tests::PACKED_USED.set(true);
             // Sorted by key, with the merge kernel run only inside equal-key
             // groups.
         } else if task_local_sort {
@@ -1633,6 +1668,71 @@ where
         .into_iter()
         .map(|m| m.into_inner().expect("partition mutex poisoned"))
         .collect())
+}
+
+// Keep only the optional sort out of line. With separate distribution
+// workers, LLVM 23 stopped inlining the overflow write under the bucket
+// lock and ruSTAR slowed down even with reuse off. If this changes, check
+// both the pivot search and the pooled append in both modes.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sort_reusing<S: Symbol, I: Index, L: LimitProvider>(
+    text: &[S],
+    lp: &L,
+    packed_seed: &Option<(Packer, BoundaryRank)>,
+    sa: &mut [I],
+    sa_w: &mut [I],
+    lcp_arr: &mut [I],
+    lcp_w: &mut [I],
+    opts: &ExtMemOpts,
+    dispatch: LcpDispatch,
+) {
+    // One table lives for this chunk only. Entries describe matches in the
+    // original text, so different packed keys may reuse the same interval.
+    // Drop it before splitting the sorted chunk or taking any bucket lock.
+    let mut memo = if sa.len() > 1 {
+        memo_config(opts.lcp_memoization).map(GeometricMemo::for_phase1)
+    } else {
+        None
+    };
+    if let Some((packer, rank)) = packed_seed.as_ref() {
+        crate::pack::seed_subarray::<_, _, _, true>(
+            text,
+            lp,
+            packer,
+            *rank,
+            sa,
+            lcp_arr,
+            sa_w,
+            lcp_w,
+            dispatch,
+            true,
+            memo.as_mut(),
+        );
+        #[cfg(test)]
+        {
+            tests::PACKED_USED.set(true);
+            if memo.is_some_and(|m| m.finish().skipped_matches > 0) {
+                tests::PACKED_REUSED.set(true);
+            }
+        }
+    } else {
+        sample_sort::merge_sort_task_local_memoized(
+            text,
+            lp,
+            sa,
+            sa_w,
+            lcp_arr,
+            lcp_w,
+            opts.max_context,
+            dispatch,
+            memo.as_mut(),
+        );
+        #[cfg(test)]
+        if memo.is_some_and(|m| m.finish().skipped_matches > 0) {
+            tests::UNPACKED_REUSED.set(true);
+        }
+    }
 }
 
 /// Upper bound of `pivot` in `records`, searched forward from the previous
@@ -2393,47 +2493,206 @@ impl<I: Index> CascadeWorkspace<I> {
 mod tests {
     use super::*;
     use crate::build_in_memory;
-    use std::ffi::OsString;
+    use crate::pack::tests::repeated_chunk;
+    use std::process::Command;
     use tempfile::tempdir;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    thread_local! {
+        pub(super) static PACKED_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static PACKED_REUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static UNPACKED_REUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
-    struct EnvGuard(Vec<(&'static str, Option<OsString>)>);
+    #[test]
+    fn external_packed_policy_reuses_intervals() {
+        // One task on a private worker isolates the observation from parallel tests.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let text = repeated_chunk();
+            let mut expected: Vec<u64> = (0..text.len() as u64).collect();
+            expected.sort_unstable_by_key(|&p| &text[p as usize..]);
+            let dir = tempdir().unwrap();
+            let opts = ExtMemOpts::default()
+                .work_dir(dir.path())
+                .subproblem_count(1)
+                .packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly);
+            for (enabled, phase4) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut opts = opts.clone().phase1_memoization(enabled);
+                if phase4 {
+                    opts = opts.lcp_memoization(LcpMemoizationPolicy::geometric());
+                }
+                PACKED_REUSED.set(false);
+                let mut got = Vec::new();
+                build_ext_mem(&text, &opts, |pos| {
+                    got.push(pos);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(got, expected);
+                assert_eq!(
+                    PACKED_REUSED.get(),
+                    enabled && phase4,
+                    "packed phase-1 reuse"
+                );
+                PACKED_REUSED.set(false);
+                got.clear();
+                build_ext_mem_for_filter(
+                    &text,
+                    |p| p % 2 == 0,
+                    &opts,
+                    |pos| {
+                        got.push(pos);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                let filtered: Vec<_> = expected.iter().copied().filter(|p| p % 2 == 0).collect();
+                assert_eq!(got, filtered);
+                assert_eq!(
+                    PACKED_REUSED.get(),
+                    enabled && phase4,
+                    "filtered phase-1 reuse"
+                );
+                PACKED_REUSED.set(false);
+                got.clear();
+                let positions = (0..text.len()).step_by(2).rev().map(|p| p as u64).collect();
+                build_ext_mem_for_positions(&text, positions, &opts, |pos| {
+                    got.push(pos);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(got, filtered);
+                assert_eq!(
+                    PACKED_REUSED.get(),
+                    enabled && phase4,
+                    "subset phase-1 reuse"
+                );
+            }
+        });
+    }
 
-    impl EnvGuard {
-        fn capture(keys: &[&'static str]) -> Self {
-            Self(
-                keys.iter()
-                    .map(|&key| (key, std::env::var_os(key)))
-                    .collect(),
-            )
-        }
+    #[test]
+    fn external_phase1_reuse_requires_task_local_sort() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let dir = tempdir().unwrap();
+        let mut text = repeated_chunk();
+        // Two equal chunks so each eligible worker can learn a long interval.
+        text.extend_from_within(..);
 
-        fn set(&self, key: &'static str, value: &str) {
-            // The test serializes every mutation through ENV_LOCK and restores
-            // all touched variables before releasing it.
-            unsafe { std::env::set_var(key, value) };
-        }
-
-        fn remove(&self, key: &'static str) {
-            // Serialized and restored under ENV_LOCK, as in `set`.
-            unsafe { std::env::remove_var(key) };
+        use PackedPrefixSeedPolicy::{DenseAlphabetOnly, Disabled, Remap};
+        for (seed, cap, gapped, packed) in [
+            (Disabled, usize::MAX, false, false),
+            (DenseAlphabetOnly, usize::MAX, false, true),
+            (DenseAlphabetOnly, usize::MAX, true, false),
+            (DenseAlphabetOnly, 2048, false, false),
+            (
+                Remap {
+                    max_extra_bytes: text.len(),
+                },
+                usize::MAX,
+                true,
+                true,
+            ),
+        ] {
+            let input: Vec<u8> = text
+                .iter()
+                .map(|&x| if gapped { b"ACGT"[x as usize] } else { x })
+                .collect();
+            // PlainText breaks ties at the context cap by remaining suffix length.
+            let mut expected: Vec<u64> = (0..input.len() as u64).collect();
+            expected.sort_unstable_by_key(|&p| {
+                let suffix = &input[p as usize..];
+                (&suffix[..suffix.len().min(cap)], suffix.len())
+            });
+            for parts in [1, 2] {
+                for enabled in [false, true] {
+                    let opts = ExtMemOpts::default()
+                        .work_dir(dir.path())
+                        .subproblem_count(parts)
+                        .max_context(cap)
+                        .packed_prefix_seed(seed)
+                        .lcp_memoization(LcpMemoizationPolicy::geometric())
+                        .phase1_memoization(enabled);
+                    let mut got = Vec::new();
+                    pool.install(|| {
+                        build_ext_mem(&input, &opts, |p| {
+                            got.push(p);
+                            Ok(())
+                        })
+                        .unwrap();
+                    });
+                    // Read and reset the flags on every private worker.
+                    let flags = pool.broadcast(|_| {
+                        (
+                            PACKED_USED.replace(false),
+                            PACKED_REUSED.replace(false),
+                            UNPACKED_REUSED.replace(false),
+                        )
+                    });
+                    assert_eq!(flags.iter().any(|f| f.0), packed);
+                    let reused = (flags.iter().any(|f| f.1), flags.iter().any(|f| f.2));
+                    let eligible = enabled && parts >= pool.current_num_threads();
+                    assert_eq!(got, expected);
+                    assert_eq!(
+                        reused,
+                        (eligible && packed, eligible && !packed),
+                        "{seed:?} cap={cap} gapped={gapped} parts={parts} enabled={enabled}"
+                    );
+                }
+            }
         }
     }
 
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in self.0.drain(..) {
-                // See EnvGuard::set: this runs while the serial test lock is
-                // still held and restores the process environment exactly.
-                unsafe {
-                    if let Some(value) = value {
-                        std::env::set_var(key, value);
-                    } else {
-                        std::env::remove_var(key);
-                    }
-                }
+    // Configure only child processes. A test mutex cannot protect unrelated
+    // readers of the process environment on Unix.
+    fn check_env_cases(
+        test: &str,
+        count: usize,
+        configure: impl Fn(&mut Command, usize),
+        verify: impl Fn(ExtMemOpts, usize),
+    ) {
+        const CASE: &str = "CAPS_SA_TEST_ENV_CASE";
+        if let Ok(id) = std::env::var(CASE) {
+            let (name, index) = id.split_once(':').unwrap();
+            assert_eq!(name, test);
+            let case = index.parse().unwrap();
+            assert!(case < count);
+            verify(ExtMemOpts::from_env(), case);
+            println!("passed {id}");
+            return;
+        }
+        for case in 0..count {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &format!("ext_mem::tests::{test}"), "--nocapture"]);
+            for key in [
+                "CAPS_SA_PACKED_PREFIX_SEED",
+                "CAPS_SA_PACKED_PREFIX_REMAP_BYTES",
+                "CAPS_SA_PHASE1_MEMO",
+                "CAPS_SA_GEOMETRIC_MEMO",
+                "CAPS_SA_MEMO_PROBE",
+                "CAPS_SA_MEMO_MIN_LCP",
+                "CAPS_SA_MEMO_ACTIVATE_ENTRIES",
+                "CAPS_SA_MEMO_CAPACITY",
+                "CAPS_SA_MEMO_STATS",
+            ] {
+                child.env_remove(key);
             }
+            let id = format!("{test}:{case}");
+            child.env(CASE, &id);
+            configure(&mut child, case);
+            let output = child.output().unwrap();
+            // The test harness also exits successfully when no test matched.
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains(&format!("passed {id}")),
+                "{test} case {case}: {output:?}"
+            );
         }
     }
 
@@ -2480,6 +2739,7 @@ mod tests {
     fn memoization_policy_defaults_to_disabled() {
         let opts = ExtMemOpts::default();
         assert_eq!(opts.packed_prefix_seed, PackedPrefixSeedPolicy::Disabled);
+        assert!(!opts.phase1_memoization);
         assert_eq!(opts.lcp_memoization, LcpMemoizationPolicy::Disabled);
         assert!(!opts.collect_lcp_memoization_stats);
 
@@ -2568,28 +2828,23 @@ mod tests {
 
     #[test]
     fn from_env_parses_packed_seed_policy() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let keys = [
-            "CAPS_SA_PACKED_PREFIX_SEED",
-            "CAPS_SA_PACKED_PREFIX_REMAP_BYTES",
-        ];
-        let env = EnvGuard::capture(&keys);
-        for &key in &keys {
-            env.remove(key);
-        }
-
-        env.set("CAPS_SA_PACKED_PREFIX_SEED", "true");
-        assert_eq!(
-            ExtMemOpts::from_env().packed_prefix_seed,
-            PackedPrefixSeedPolicy::DenseAlphabetOnly
-        );
-
-        env.set("CAPS_SA_PACKED_PREFIX_REMAP_BYTES", "12345");
-        assert_eq!(
-            ExtMemOpts::from_env().packed_prefix_seed,
-            PackedPrefixSeedPolicy::Remap {
-                max_extra_bytes: 12_345,
-            }
+        check_env_cases(
+            "from_env_parses_packed_seed_policy",
+            3,
+            |child, case| {
+                child.env("CAPS_SA_PACKED_PREFIX_SEED", "true");
+                if let Some(budget) = [None, Some("12345"), Some("0")][case] {
+                    child.env("CAPS_SA_PACKED_PREFIX_REMAP_BYTES", budget);
+                }
+            },
+            |opts, case| {
+                let expected = match case {
+                    0 => PackedPrefixSeedPolicy::DenseAlphabetOnly,
+                    1 => PackedPrefixSeedPolicy::remap(12_345),
+                    _ => PackedPrefixSeedPolicy::remap(0),
+                };
+                assert_eq!(opts.packed_prefix_seed, expected);
+            },
         );
     }
 
@@ -2613,43 +2868,66 @@ mod tests {
     }
 
     #[test]
+    fn phase1_opt_in_does_not_change_packing_or_phase4() {
+        check_env_cases(
+            "phase1_opt_in_does_not_change_packing_or_phase4",
+            8,
+            |child, bits| {
+                let keys = [
+                    "CAPS_SA_PHASE1_MEMO",
+                    "CAPS_SA_GEOMETRIC_MEMO",
+                    "CAPS_SA_PACKED_PREFIX_SEED",
+                ];
+                for (i, key) in keys.iter().enumerate() {
+                    child.env(key, if bits & (1 << i) != 0 { "1" } else { "0" });
+                }
+            },
+            |opts, bits| {
+                assert_eq!(opts.phase1_memoization, bits & 1 != 0);
+                assert_eq!(
+                    opts.lcp_memoization != LcpMemoizationPolicy::Disabled,
+                    bits & 2 != 0
+                );
+                assert_eq!(
+                    opts.packed_prefix_seed != PackedPrefixSeedPolicy::Disabled,
+                    bits & 4 != 0
+                );
+            },
+        );
+    }
+
+    #[test]
     fn from_env_parses_memoization_policy_and_rejects_zero_values() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let keys = [
-            "CAPS_SA_GEOMETRIC_MEMO",
-            "CAPS_SA_MEMO_PROBE",
-            "CAPS_SA_MEMO_MIN_LCP",
-            "CAPS_SA_MEMO_ACTIVATE_ENTRIES",
-            "CAPS_SA_MEMO_CAPACITY",
-            "CAPS_SA_MEMO_STATS",
-        ];
-        let env = EnvGuard::capture(&keys);
-        env.set("CAPS_SA_GEOMETRIC_MEMO", "true");
-        env.set("CAPS_SA_MEMO_PROBE", "32");
-        env.set("CAPS_SA_MEMO_MIN_LCP", "256");
-        env.set("CAPS_SA_MEMO_ACTIVATE_ENTRIES", "8");
-        env.set("CAPS_SA_MEMO_CAPACITY", "512");
-        env.set("CAPS_SA_MEMO_STATS", "yes");
-
-        let opts = ExtMemOpts::from_env();
-        let LcpMemoizationPolicy::Geometric(config) = opts.lcp_memoization else {
-            panic!("environment should enable geometric memoization");
-        };
-        assert_eq!(config.probe_symbols(), 32);
-        assert_eq!(config.min_lcp_symbols(), 256);
-        assert_eq!(config.activate_after_entries(), 8);
-        assert_eq!(config.max_entries_per_partition(), 512);
-        assert!(opts.collect_lcp_memoization_stats);
-
-        env.set("CAPS_SA_MEMO_PROBE", "0");
-        env.set("CAPS_SA_MEMO_MIN_LCP", "0");
-        env.set("CAPS_SA_MEMO_ACTIVATE_ENTRIES", "0");
-        env.set("CAPS_SA_MEMO_CAPACITY", "0");
-        let opts = ExtMemOpts::from_env();
-        let LcpMemoizationPolicy::Geometric(config) = opts.lcp_memoization else {
-            panic!("environment should still enable geometric memoization");
-        };
-        assert_eq!(config, GeometricMemoizationConfig::default());
+        check_env_cases(
+            "from_env_parses_memoization_policy_and_rejects_zero_values",
+            2,
+            |child, case| {
+                child.env("CAPS_SA_GEOMETRIC_MEMO", "true");
+                child.env("CAPS_SA_MEMO_STATS", "yes");
+                for (key, value) in [
+                    ("CAPS_SA_MEMO_PROBE", "32"),
+                    ("CAPS_SA_MEMO_MIN_LCP", "256"),
+                    ("CAPS_SA_MEMO_ACTIVATE_ENTRIES", "8"),
+                    ("CAPS_SA_MEMO_CAPACITY", "512"),
+                ] {
+                    child.env(key, if case == 0 { value } else { "0" });
+                }
+            },
+            |opts, case| {
+                let LcpMemoizationPolicy::Geometric(config) = opts.lcp_memoization else {
+                    panic!("environment should enable geometric memoization");
+                };
+                assert!(opts.collect_lcp_memoization_stats);
+                if case == 0 {
+                    assert_eq!(config.probe_symbols(), 32);
+                    assert_eq!(config.min_lcp_symbols(), 256);
+                    assert_eq!(config.activate_after_entries(), 8);
+                    assert_eq!(config.max_entries_per_partition(), 512);
+                } else {
+                    assert_eq!(config, GeometricMemoizationConfig::default());
+                }
+            },
+        );
     }
 
     fn assert_matches_in_memory(text: &[u8], p: usize) {

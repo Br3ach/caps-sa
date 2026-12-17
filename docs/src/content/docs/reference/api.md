@@ -81,7 +81,8 @@ Sample-sort / external-memory tuning. `Default::default()` is tuned for genome-s
 | `physical_file_count` | `0` → auto | Physical temp files in the bucket pool. `0` picks one per worker; the `p` logical partition buckets collapse onto this pool. |
 | `ordered_phase4_emit` | `false` | Opt into the bounded ordered emitter (lower transient residency on skewed inputs, slightly slower on balanced ones). |
 | `packed_prefix_seed` | `Disabled` | Optional fixed-depth packed-key seed for external-memory phase 1. `DenseAlphabetOnly` adds no text-sized copy. |
-| `lcp_memoization` | `Disabled` | Optional exact long-LCP reuse. `LcpMemoizationPolicy::geometric()` selects the GRCh38-tuned defaults. |
+| `phase1_memoization` | `false` | Extend the selected geometric policy to task-local external phase 1. |
+| `lcp_memoization` | `Disabled` | Exact long-LCP reuse for phase 4. `LcpMemoizationPolicy::geometric()` selects the GRCh38-tuned defaults. |
 
 `ExtMemOpts` is non-exhaustive. Construct it with `default()` or `from_env()`
 and use its builder methods rather than an external struct literal.
@@ -140,13 +141,24 @@ remap budget. The latter takes precedence when both are set.
 
 #### Geometric LCP memoization
 
-Memoization is opt-in and applies only to phase-4 partition merges:
+Phase 1 reuse is available on the development branch. It requires geometric
+memoization and an explicit opt-in.
+External phase 1 uses one table per subarray when there are at least as
+many subarrays as Rayon workers. The final merges
+of equal packed-key groups share that table. With packing disabled, the
+subarray's final merge uses it directly. Smaller recursive merges and
+phase 1 of in-memory sample sort use direct comparisons.
+
+Phase 4 uses one table per partition in both sample-sort builders:
 
 ```rust
 use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
 
 let opts = ExtMemOpts::default()
     .lcp_memoization(LcpMemoizationPolicy::geometric());
+
+// Optional on the development branch. Unavailable in 0.7.0.
+// let opts = opts.phase1_memoization(true);
 ```
 
 For explicit tuning, pass a `GeometricMemoizationConfig` directly. The
@@ -167,11 +179,13 @@ let opts = ExtMemOpts::default().lcp_memoization(memo);
 | --- | ---: | --- |
 | `probe_symbols` | 256 | Symbols compared normally before an active-table lookup. |
 | `min_lcp_symbols` | 1,024 | Minimum exact LCP admitted to the table. |
-| `activate_after_entries` | 64 | Learned entries required before lookup begins. |
-| `max_entries_per_partition` | 4,096 | Hard bound for one partition-local table. |
+| `activate_after_entries` | 64 | Entries required before phase 4 lookup. Phase 1 can reuse the first entry immediately. |
+| `max_entries_per_partition` | 4,096 | Maximum entries per phase 1 task or phase 4 partition table. |
 
-`ExtMemOpts::from_env()` additionally recognizes
-`CAPS_SA_GEOMETRIC_MEMO`, `CAPS_SA_MEMO_PROBE`,
+For `ExtMemOpts::from_env()`, set `CAPS_SA_GEOMETRIC_MEMO=1` for phase 4.
+On the development branch, also set `CAPS_SA_PHASE1_MEMO=1` to extend
+it to external phase 1.
+Tuning variables include `CAPS_SA_MEMO_PROBE`,
 `CAPS_SA_MEMO_MIN_LCP`, `CAPS_SA_MEMO_ACTIVATE_ENTRIES`, and
 `CAPS_SA_MEMO_CAPACITY`. `ExtMemOpts::default()` never reads them. See
 [Geometric LCP memoization](/caps-sa/concepts/geometric-memoization/) for the

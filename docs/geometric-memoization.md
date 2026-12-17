@@ -1,10 +1,9 @@
 # Geometric LCP memoization design
 
 This document turns the endpoint construction in `LCP-memoization.pdf` into
-an opt-in policy for the production external-memory path. The implementation
-is deliberately phase-4-only: each partition cascade owns an independent,
-bounded table and the ordinary direct kernel remains available without table
-allocation or per-comparison policy dispatch.
+an opt-in policy for the production external-memory path. Each phase-1 task and
+phase-4 partition cascade can own a separate bounded table. The default
+direct kernel requires no table allocation or per-comparison policy dispatch.
 
 ## Exact interval invariant
 
@@ -58,14 +57,18 @@ Use one table per phase-4 partition cascade.
 - A partition cascade is sequential in current `main`, so the table requires
   no locks, atomics, or shared ownership.
 - Reuse across the cascade levels captures the redundancy the note targets.
-- Tables disappear when their partition result is emitted, naturally bounding
+- Tables disappear when their partition merge finishes, naturally bounding
   lifetime and avoiding stale global state.
 - Up to `4 * threads` partitions are in flight, so a strict per-table entry
   cap gives a predictable global memory bound.
-- Phase 1 remains on the direct LCP path. Its recursive Rayon work can migrate
-  between workers; sharing a table there would introduce contention, while
-  thread-local tables would lose task-level locality. Phase 4 is the cleaner
-  and more important first experiment.
+
+In external phase 1, when the number of subarrays reaches the Rayon worker count,
+each subarray is sorted inside a single task. Its final merge can reuse an
+exact interval immediately. With packed seeding, the final merges of all
+equal-key groups in that subarray share one table. Smaller recursive merges,
+in-memory phase 1 and sorts that split across workers use direct comparisons.
+Storage is allocated only when the first exact interval is admitted.
+The task drops the table before returning. No table is shared between tasks.
 
 The first implementation uses a sorted `Vec<(diagonal, endpoint, start)>`.
 Successor lookup is a binary search. Tables observed on the chromosome-21
@@ -76,15 +79,18 @@ per-table cap bounds insertion shifts and total memory on adversarial input.
 ## Public policy and tunables
 
 Memoization is selected per construction through `ExtMemOpts` and remains
-disabled by default:
+disabled by default. Extend the geometric policy to phase 1 with an explicit opt-in.
 
 ```rust
 let opts = caps_sa::ExtMemOpts::default()
     .lcp_memoization(caps_sa::LcpMemoizationPolicy::geometric());
+
+// Optional on the development branch. Unavailable in 0.7.0.
+// let opts = opts.phase1_memoization(true);
 ```
 
 The configuration is opaque and non-exhaustive. Its getters expose symbol
-probe, exact-LCP admission, lazy-activation, and per-partition entry limits;
+probe, exact-LCP admission, phase 4 activation, and per-table entry limits.
 `with_*` methods take `NonZeroUsize` values and tune them without tying callers
 to the struct layout or admitting zero-valued, ineffective configurations. The
 measured defaults deliberately keep short comparisons on the direct path:
@@ -93,15 +99,16 @@ measured defaults deliberately keep short comparisons on the direct path:
 |---|---:|---|
 | Ordinary probe before lookup | 256 symbols | `CAPS_SA_MEMO_PROBE` |
 | Minimum exact LCP admitted | 1,024 symbols | `CAPS_SA_MEMO_MIN_LCP` |
-| Entries per partition | 4,096 | `CAPS_SA_MEMO_CAPACITY` |
-| Entries learned before lookup | 64 | `CAPS_SA_MEMO_ACTIVATE_ENTRIES` |
+| Entries per table | 4,096 | `CAPS_SA_MEMO_CAPACITY` |
+| Phase 4 entries learned before lookup | 64 | `CAPS_SA_MEMO_ACTIVATE_ENTRIES` |
 
-`ExtMemOpts::from_env()` also recognizes `CAPS_SA_GEOMETRIC_MEMO=1`. Environment
+`ExtMemOpts::from_env()` recognizes `CAPS_SA_PHASE1_MEMO=1` to extend
+`CAPS_SA_GEOMETRIC_MEMO=1` to external phase 1. Environment
 variables are parsed only by that explicit constructor; `ExtMemOpts::default()`
 and the build itself never consult them for memoization policy. Invalid and
 zero-valued numeric overrides retain the defaults.
 
-Detailed per-call instrumentation is an intentionally unstable diagnostic,
+Detailed phase-4 instrumentation is an intentionally unstable diagnostic,
 enabled with `CAPS_SA_MEMO_STATS=1` through `ExtMemOpts::from_env()`. Counters
 are collected only when phase profiling is also enabled, preventing diagnostic
 branches from contaminating ordinary memoized runs.
@@ -229,11 +236,9 @@ flat vector, i.e. no repeatable timing difference. Its measured peak RSS was
 penalty. The flat vector remains the best production representation measured
 here.
 
-The next promising work is therefore not another general map. It is either a
-fixed-capacity, allocation-free per-diagonal cache (which must beat the flat
-vector end-to-end), or moving reuse into phase 1 where most LCP work occurs.
-The latter requires a task-local ownership design because Rayon recursion can
-migrate between workers.
+These measurements predate task-local phase 1 reuse. To evaluate its cost,
+compare the same input and packing policy with phase 4 memoization held
+fixed. Check total time as well as the separate sort and merge times.
 
 ## Required evidence before default enablement
 

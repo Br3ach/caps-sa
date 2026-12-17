@@ -5,10 +5,11 @@ description: When and how to reuse exact long common-prefix intervals in externa
 
 Geometric LCP memoization is an optional optimization for inputs in which many
 suffix comparisons revisit the same long matching text intervals. It applies
-to the final partition merges of the external-memory and in-memory sample-sort
-builders. The ordinary direct merge remains the default.
+to task-local final merges in external phase 1 and to phase 4 in both the
+external-memory and in-memory sample-sort builders. The ordinary direct
+merge remains the default.
 
-## Enable the measured policy
+## Enable the measured phase 4 policy
 
 ```rust
 use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
@@ -29,8 +30,14 @@ CAPS_SA_GEOMETRIC_MEMO=1 your-program
 ```
 
 Your program must construct options with `ExtMemOpts::from_env()` for this to
-take effect. `ExtMemOpts::default()` and the builders do not implicitly read
-environment variables.
+take effect. `ExtMemOpts::default()` and the builders do not read these
+memoization settings from the environment.
+
+On the development branch, extend the geometric policy to external phase 1
+with `.phase1_memoization(true)` or `CAPS_SA_PHASE1_MEMO=1`. Version 0.7.0
+supports phase 4 only. Packed seeding is independent.
+Environment tuning applies to each enabled phase. Only phase 4 uses the
+activation threshold and diagnostic counters.
 
 ## When it helps
 
@@ -38,9 +45,9 @@ The policy targets **repeated long contexts**, not repetitions in the abstract.
 Most suffix comparisons are short and should finish in the SIMD direct path
 without touching a table. Memoization helps when many comparisons survive the
 ordinary probe and overlap exact long-LCP intervals learned earlier in the
-same partition cascade.
+same subarray or partition cascade.
 
-On the complete production-shaped fixture used for ruSTAR integration:
+The following ruSTAR measurements predate phase 1 memoization:
 
 - GENCODE Human v50 GRCh38 primary assembly plus comprehensive annotation;
 - 6,557,611,930 text symbols and 6,176,694,310 retained ACGT-starting suffixes;
@@ -74,8 +81,15 @@ the source genome contains `N`s.
 
 ## Why it stays cheap when inactive
 
+With phase 1 reuse enabled, each subarray gets a private table when there
+are at least as many subarrays as Rayon workers. Storage is allocated on the first
+admitted interval. The final merge can reuse that interval immediately.
+When packing is enabled, all equal-key groups in the same subarray share
+the table. Smaller recursive merges and sorts split across workers continue
+to compare directly.
+
 Each phase-4 partition cascade owns its table. There are no shared writes,
-locks, or atomics, and the table disappears when the partition is emitted.
+locks, or atomics, and the table disappears when its merge finishes.
 Before lookup begins, the direct kernel trains the table. After activation, a
 comparison still scans a short prefix normally and touches the table only if
 all probe symbols match.
@@ -86,8 +100,8 @@ The defaults are deliberately conservative:
 | --- | ---: | --- |
 | Probe | 256 symbols | Keep short comparisons on the direct SIMD path. |
 | Minimum exact LCP | 1,024 symbols | Avoid storing intervals too short to repay lookup cost. |
-| Activation | 64 entries | Avoid lookup in partitions that learn little reusable structure. |
-| Capacity | 4,096 entries | Bound memory and insertion work per partition. |
+| Phase 4 activation | 64 entries | Avoid lookup in partitions that learn little reusable structure. |
+| Capacity | 4,096 entries | Bound entries and insertion work per table in either phase. |
 
 Tables use a compact sorted vector. Hash-based layouts were timing-neutral on
 the complete workload and added about 648 MiB peak RSS, so they were not

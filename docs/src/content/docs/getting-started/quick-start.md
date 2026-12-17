@@ -58,28 +58,28 @@ gapped alphabets and custom boundary conventions.
 ### Optional: reuse repeated long contexts
 
 For inputs with many long repeated contexts, opt into geometric LCP
-memoization for the final partition merges:
+memoization for phase 4 merges. Development builds can also reuse matches
+in task-local external phase 1 sorts.
 
 ```rust
-use caps_sa::{ExtMemOpts, LcpMemoizationPolicy, PackedPrefixSeedPolicy};
+use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
 
 let opts = ExtMemOpts::default()
-    .packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly)
     .lcp_memoization(LcpMemoizationPolicy::geometric());
+
+// Optional on the development branch. Unavailable in 0.7.0.
+// let opts = opts.phase1_memoization(true);
 ```
 
-It is intentionally disabled by default. Ordinary short comparisons run
-directly; each partition activates its bounded local table only after learning
-enough exact long-LCP intervals. The complete ruSTAR-shaped GRCh38 + GENCODE
-v50 workload improved by 8.4% in the isolated A/B, while smaller or less
-repetitive inputs can be neutral or slightly slower. See
+Phase 1 reuse is off by default and requires the geometric policy. Packing
+is independent. A task can reuse the first exact interval across packed
+groups. Phase 4 waits for each partition to learn enough intervals. See
 [Geometric LCP memoization](/caps-sa/concepts/geometric-memoization/) before
 enabling it broadly.
 
-The policies compose: packed prefixes reduce phase 1, while geometric
-memoization reduces phase 4. On complete ruSTAR-shaped GRCh38 + GENCODE v50,
-the memoized build improved from 171.205 to 134.618 seconds when the packed
-seed was also enabled, with identical output.
+In the earlier ruSTAR comparison on GRCh38 + GENCODE v50, only phase 4
+used memoization. Enabling packed prefixes reduced build time from
+171.205 to 134.618 seconds. Position counts and ordered hashes matched.
 
 ## Library: sort only a subset
 

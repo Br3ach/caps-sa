@@ -98,20 +98,24 @@ the possible text-sized ranked copy explicit and declines it when the budget
 is insufficient.
 
 Inputs with many repeated long contexts can opt into bounded geometric LCP
-memoization during the final partition merges:
+memoization. Set `phase1_memoization(true)` to extend it to external phase 1.
+Each task-local sort shares one table across its final merges, including
+across packed groups. Phase 4 uses a separate table per partition.
 
 ```rust
-use caps_sa::{LcpMemoizationPolicy, PackedPrefixSeedPolicy};
+use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
 
 let opts = ExtMemOpts::default()
-    .packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly)
     .lcp_memoization(LcpMemoizationPolicy::geometric());
+
+// Optional on the development branch. Unavailable in 0.7.0.
+// let opts = opts.phase1_memoization(true);
 ```
 
-The two policies act on different phases and compose on the ruSTAR workload:
-the current 32-core GRCh38 + GENCODE v50 A/B measured 171.205 seconds with
-memoization alone and 134.618 seconds with both enabled (21.4% faster), with
-identical output.
+Before phase 1 supported memoization, the 32-core ruSTAR comparison on
+GRCh38 + GENCODE v50 measured 171.205 seconds with phase 4 memoization
+alone and 134.618 seconds with packed-prefix seeding added (21.4% faster).
+Both configurations produced matching position counts and ordered hashes.
 
 The direct path remains the default: memoization pays only when the workload
 contains enough repeated long contexts. See the
