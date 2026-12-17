@@ -637,6 +637,32 @@ pub struct PooledExtMemBucket<T: BucketRecord> {
 }
 
 impl<T: BucketRecord> PooledExtMemBucket<T> {
+    fn partition_capacity(n: usize, p: usize) -> usize {
+        // Each of p chunks can add one boundary per partition. Growing this
+        // vector under the bucket lock stalled other workers in ruSTAR.
+        // Cap the initial reservation across all p buckets to avoid quadratic
+        // allocation on large builds. Normal growth still works on failure.
+        const BUDGET: usize = 256 * 1024 * 1024;
+        let slots = BUDGET / size_of::<usize>() / p.max(1);
+        // Each run needs at least one record. Use average occupancy as a
+        // hint for sparse inputs. A skewed bucket can still grow past it.
+        let runs = p.min(n.div_ceil(p.max(1)));
+        if slots > runs {
+            runs + 1 // Includes the initial zero.
+        } else {
+            // Keep the usual doubling sequence if further growth is needed.
+            slots.checked_ilog2().map_or(0, |log| 1 << log)
+        }
+    }
+
+    pub(crate) fn reserve_partition_boundaries(&mut self, n: usize, p: usize) {
+        let capacity = Self::partition_capacity(n, p);
+        let additional = capacity.saturating_sub(self.boundaries.len());
+        // The budget covers the hint only. A failed reservation leaves the
+        // initial zero intact and mark_boundary can still grow the vector.
+        let _ = self.boundaries.try_reserve_exact(additional);
+    }
+
     fn new(phys: Arc<PhysicalFile>) -> Self {
         Self::with_buffer_records(phys, DEFAULT_BUFFER_RECORDS)
     }
@@ -1380,6 +1406,29 @@ mod tests {
         assert_eq!(b.boundaries(), &[0, 3, 7, 10]);
         let loaded = b.load_all().unwrap();
         assert_eq!(loaded.len(), 10);
+    }
+
+    #[test]
+    fn pooled_partition_reservation_is_bounded() {
+        let dir = tempdir().unwrap();
+        let pool = BucketPool::new(1, dir.path()).unwrap();
+        let mut b = pool.new_bucket::<SaLcp<u64>>(0);
+        b.reserve_partition_boundaries(359_616_038, 5488);
+        assert!(b.boundaries.capacity() >= 5489);
+        assert_eq!(b.boundaries(), &[0]);
+
+        type Bucket = PooledExtMemBucket<SaLcp<u64>>;
+        assert_eq!(Bucket::partition_capacity(5488, 5488), 2);
+        assert_eq!(Bucket::partition_capacity(usize::MAX, usize::MAX), 0);
+        assert!(Bucket::partition_capacity(usize::MAX, 1 << 16) * size_of::<usize>() <= 4096);
+        let mut large = pool.new_bucket::<SaLcp<u64>>(0);
+        large.reserve_partition_boundaries(5488, 5488);
+        let n = large.boundaries.capacity() + 1;
+        for _ in 0..n {
+            large.add_slice(&[SaLcp { pos: 1, lcp: 0 }]).unwrap();
+            large.mark_boundary();
+        }
+        assert_eq!(large.boundaries(), (0..=n).collect::<Vec<_>>());
     }
 
     #[test]

@@ -597,7 +597,15 @@ where
         std::mem::size_of::<I>() * 8
     ));
 
-    let part_factory = |j: usize| phase3_pool.new_bucket::<SaLcp<I>>(j);
+    // The external builder chooses pivots in phase 0 and distributes runs
+    // during phase 1. Only the in-memory builder collects samples
+    // for a separate phase 2. Reserve here, before workers contend for the
+    // bucket locks, since adding a run also records its end offset.
+    let part_factory = |j: usize| {
+        let mut bucket = phase3_pool.new_bucket::<SaLcp<I>>(j);
+        bucket.reserve_partition_boundaries(n, p);
+        bucket
+    };
 
     let t = Instant::now();
     let pivots = phase0_presample_pivots::<S, I, L>(text, lp, &source, p, opts, dispatch);
