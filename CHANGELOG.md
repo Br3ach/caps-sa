@@ -6,6 +6,7 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ### Fixed
 
+- Reject an undersized full-text index before allocating the suffix array.
 - Preserve order and count for repeated starts at 2^32 symbols. External
   explicit-position builds at that length use comparison sorting. Generic
   subsets widen only the prefix arrays when needed.

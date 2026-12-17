@@ -94,6 +94,10 @@ impl Default for Opts {
 /// smaller when one runs off the end of `text`" tie-break is applied — i.e.
 /// the algorithm behaves as if `text` is followed by an implicit symbol
 /// smaller than all of `S`.
+///
+/// # Panics
+///
+/// Panics if the last suffix position cannot be represented by `I`.
 pub fn build_in_memory<S, I>(text: &[S]) -> Vec<I>
 where
     S: Symbol,
@@ -103,6 +107,10 @@ where
 }
 
 /// Variant of [`build_in_memory`] that accepts tuning options.
+///
+/// # Panics
+///
+/// Panics if the last suffix position cannot be represented by `I`.
 pub fn build_in_memory_with_opts<S, I>(text: &[S], opts: &Opts) -> Vec<I>
 where
     S: Symbol,
@@ -115,6 +123,10 @@ where
 /// With [`PlainText`] this is identical to [`build_in_memory`]; with
 /// [`SegmentedText`][crate::limits::SegmentedText] the LCP scans stop
 /// at segment boundaries.
+///
+/// # Panics
+///
+/// Panics if the last suffix position cannot be represented by `I`.
 pub fn build_in_memory_with<S, I, L>(text: &[S], lp: &L, opts: &Opts) -> Vec<I>
 where
     S: Symbol,
@@ -125,6 +137,12 @@ where
     if n == 0 {
         return Vec::new();
     }
+    let last = n - 1;
+    assert_eq!(
+        I::from_usize(last).to_usize(),
+        last,
+        "index type cannot represent the last suffix position"
+    );
     let positions: Vec<I> = (0..n).map(I::from_usize).collect();
     // Full-text starts are distinct. Their common prefixes fit whenever
     // the caller's index type can represent every suffix start.
@@ -837,6 +855,18 @@ mod tests {
         let positions = Vec::<u32>::with_capacity(64);
         let sa = build_in_memory_for_positions(b"banana", positions);
         assert_eq!(sa.capacity(), 0);
+    }
+
+    #[test]
+    fn full_sort_accepts_the_last_representable_start() {
+        let sa: Vec<u8> = build_in_memory(&[0u8; 256]);
+        assert!(sa.into_iter().eq((0..=u8::MAX).rev()));
+    }
+
+    #[test]
+    #[should_panic(expected = "index type cannot represent the last suffix position")]
+    fn full_sort_rejects_unrepresentable_starts() {
+        let _: Vec<u8> = build_in_memory(&[0u8; 257]);
     }
 
     #[test]
