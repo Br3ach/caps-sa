@@ -350,6 +350,68 @@ pub(crate) fn merge_sort_task_local<S, I, L>(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_sort_task_local_memoized<S, I, L>(
+    text: &[S],
+    lp: &L,
+    sa: &mut [I],
+    sa_w: &mut [I],
+    lcp_arr: &mut [I],
+    lcp_w: &mut [I],
+    max_ctx: usize,
+    dispatch: LcpDispatch,
+    memo: Option<&mut GeometricMemo>,
+) where
+    S: Symbol,
+    I: Index,
+    L: LimitProvider,
+{
+    debug_assert_eq!(sa.len(), sa_w.len());
+    debug_assert_eq!(sa.len(), lcp_arr.len());
+    debug_assert_eq!(sa.len(), lcp_w.len());
+    if sa.is_empty() {
+        return;
+    }
+
+    // Both sides begin with the same unsorted positions. Recursive calls swap
+    // source and destination roles, so every merge level writes directly into
+    // the side consumed by its parent and no level needs a copy-back pass.
+    sa_w.copy_from_slice(sa);
+    // Only the final merge consults the table. The two halves may contain
+    // distant copies that first meet here. For packed input these halves
+    // belong to one equal-key group. Keep recursion free of table lookups.
+    if let Some(memo) = memo.filter(|_| sa.len() > 1) {
+        let mid = sa.len() / 2;
+        let (left, right) = sa_w.split_at_mut(mid);
+        let (ll, rl) = lcp_w.split_at_mut(mid);
+        merge_sort_ping_pong(
+            text,
+            lp,
+            &mut sa[..mid],
+            &mut lcp_arr[..mid],
+            left,
+            ll,
+            max_ctx,
+            dispatch,
+        );
+        merge_sort_ping_pong(
+            text,
+            lp,
+            &mut sa[mid..],
+            &mut lcp_arr[mid..],
+            right,
+            rl,
+            max_ctx,
+            dispatch,
+        );
+        merge_phase1(
+            text, lp, left, right, ll, rl, sa, lcp_arr, max_ctx, dispatch, memo,
+        );
+        return;
+    }
+    merge_sort_ping_pong(text, lp, sa_w, lcp_w, sa, lcp_arr, max_ctx, dispatch);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn merge_sort_ping_pong<S, I, L>(
     text: &[S],
     lp: &L,
@@ -577,8 +639,33 @@ pub(crate) fn merge<S, I, L, P>(
     merge_body!(direct; text, lp, x, y, lcp_x, lcp_y, z, lcp_z, max_ctx, dispatch);
 }
 
-/// Phase-4 variant of [`merge`] that reuses exact LCP intervals discovered by
-/// earlier levels of the same partition cascade.
+// Share the merge body but give phase 1 its own call site. A second
+// caller of merge_memoized can change whether LLVM inlines it into the
+// phase 4 cascade, even when phase 1 reuse is disabled.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn merge_phase1<S, I, L>(
+    text: &[S],
+    lp: &L,
+    x: &[I],
+    y: &[I],
+    lcp_x: &[I],
+    lcp_y: &[I],
+    z: &mut [I],
+    lcp_z: &mut [I],
+    max_ctx: usize,
+    dispatch: LcpDispatch,
+    memo: &mut GeometricMemo,
+) where
+    S: Symbol,
+    I: Index,
+    L: LimitProvider,
+{
+    merge_body!((memo memo); text, lp, x, y, lcp_x, lcp_y, z, lcp_z, max_ctx, dispatch);
+}
+
+/// Memoizing variant of [`merge`] that reuses exact LCP intervals discovered by
+/// earlier comparisons in the same table.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn merge_memoized<S, I, L>(
     text: &[S],
@@ -694,6 +781,46 @@ fn drain<I: Index, P: Index>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_local_final_merge_preserves_positions_and_prefixes() {
+        // Copies 4096 apart first meet in the final merge. Their matching
+        // prefixes extend beyond the end of the chunk and end in a mismatch.
+        let mut text: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+            .collect();
+        text.extend_from_within(..);
+        text.extend_from_within(..2048);
+        text[9500] ^= 1;
+        let limits = crate::SegmentedText::from_lengths(text.len(), &[10000, text.len() - 10000]);
+        for n in [0, 1, 2, 6000, 6001] {
+            for cap in [255, 1024, usize::MAX] {
+                let sort = |enabled: bool| {
+                    let mut sa: Vec<u32> = (0..n as u32).collect();
+                    let mut lcp = vec![0; n];
+                    merge_sort_task_local_memoized(
+                        &text,
+                        &limits,
+                        &mut sa,
+                        &mut vec![0; n],
+                        &mut lcp,
+                        &mut vec![0; n],
+                        cap,
+                        LcpDispatch::detect(),
+                        enabled
+                            .then(|| {
+                                GeometricMemo::for_phase1(
+                                    crate::GeometricMemoizationConfig::default().into(),
+                                )
+                            })
+                            .as_mut(),
+                    );
+                    (sa, lcp)
+                };
+                assert_eq!(sort(true), sort(false));
+            }
+        }
+    }
 
     /// Brute-force reference suffix array via `sort_by` over byte slices.
     fn brute_force_sa(text: &[u8]) -> Vec<u32> {

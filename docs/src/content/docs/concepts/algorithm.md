@@ -9,7 +9,14 @@ caps-sa is a Rust port of **CaPS-SA** (Khan et al., WABI 2023). This page sketch
 
 The in-memory kernel is a **parallel merge-sort** over suffix positions. The trick is in the two-way merge: an **LCP array** travels alongside each sorted run, recording the longest common prefix between each suffix and its predecessor in that run.
 
-When merging two runs, the carried LCPs let the merge decide the order of the two front candidates in **`O(1)` in two of three cases**, falling back to a symbol-by-symbol scan only when the carried LCP exactly equals the current boundary. This is what avoids the `O(n²)` blow-up of a naive suffix comparison sort on repetitive text. The three-case analysis lives in `src/sample_sort.rs::merge`.
+When the carried LCPs differ, the merge can choose the next suffix in
+constant time. When they match, it may need to scan more symbols.
+See `merge` in `src/sample_sort.rs`.
+
+Long repeats can still require quadratic work. For a text of `n` identical
+bytes, with `n ≥ 2` a power of two, the first round of ordinary merge sort
+compares adjacent suffixes. Without a comparison cap, the matching lengths
+are `n - 1, n - 3, …, 1`. They sum to `n² / 4` in that round alone.
 
 When a fallback scan *is* needed, it runs through the **SIMD LCP fast path** (see below).
 
@@ -38,6 +45,28 @@ The bucket pool collapses the `p` logical partition buckets onto a small set of 
 :::note[Positioned I/O]
 The pooled bucket path uses positioned reads/writes (`pread`/`pwrite` on Unix, `seek_read`/`seek_write` on Windows) so many workers can share one file handle without a shared cursor. It is portable across Unix and Windows as of v0.6.1.
 :::
+
+## Geometric LCP memoization
+
+Task-local external phase-1 sorts and phase-4 merges can remember exact long-LCP
+intervals. A comparison between positions `a < b` lies on diagonal `b - a`.
+Once a comparison proves that an interval on that diagonal matches and then
+ends at a real mismatch, a later comparison starting inside the interval can
+jump directly to its known endpoint.
+
+The implementation keeps this optimization out of ordinary short comparisons:
+
+1. compare 256 symbols normally before consulting a table;
+2. admit only exact LCPs of at least 1,024 symbols;
+3. reuse intervals immediately in phase 1 and after 64 entries in phase 4;
+4. cap each table at 4,096 entries.
+
+Each eligible subarray shares one table across its final merges, including
+those of separate packed groups. Phase 4 gives each partition its own
+table. Each task or partition owns its writes and releases its table when
+it finishes.
+
+See [the API](/caps-sa/reference/api/#geometric-lcp-memoization) for settings.
 
 ## The SIMD LCP kernel
 

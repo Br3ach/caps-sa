@@ -40,6 +40,27 @@ build_ext_mem(&text, &opts, |sa_pos| {
 out.flush()?;
 ```
 
+### Optional: reuse repeated long contexts
+
+For inputs with many long repeated contexts, opt into geometric LCP
+memoization for phase 4 merges. Development builds can also reuse matches
+in task-local external phase 1 sorts.
+
+```rust
+use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
+
+let opts = ExtMemOpts::default()
+    .lcp_memoization(LcpMemoizationPolicy::geometric());
+
+// Optional on the development branch. Unavailable in 0.7.0.
+// let opts = opts.phase1_memoization(true);
+```
+
+Phase 1 reuse is off by default and requires the geometric policy. Packing
+is independent. A task can reuse the first exact interval across packed
+groups. Phase 4 waits for each partition to learn enough intervals. See
+[the API](/caps-sa/reference/api/#geometric-lcp-memoization) for settings.
+
 ## Library: sort only a subset
 
 Pass only the desired suffix starts to `build_ext_mem_for_positions`.

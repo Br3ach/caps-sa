@@ -100,13 +100,18 @@ the possible text-sized ranked copy explicit and declines it when the budget
 is insufficient.
 
 Inputs with many repeated long contexts can opt into bounded geometric LCP
-memoization during the final partition merges:
+memoization. Set `phase1_memoization(true)` to extend it to external phase 1.
+Each task-local sort shares one table across its final merges, including
+across packed groups. Phase 4 uses a separate table per partition.
 
 ```rust
 use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
 
 let opts = ExtMemOpts::default()
     .lcp_memoization(LcpMemoizationPolicy::geometric());
+
+// Optional on the development branch. Unavailable in 0.7.0.
+// let opts = opts.phase1_memoization(true);
 ```
 
 The direct path remains the default. See

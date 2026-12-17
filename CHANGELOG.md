@@ -43,6 +43,13 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
   length they can store. Existing implementations default to zero, so
   subset builds may use more memory for `usize` prefix lengths.
 
+### Changed
+
+- Add `phase1_memoization` for the final merges of task-local external
+  phase-1 sorts. Without this opt-in, `lcp_memoization` still affects only
+  phase 4. Packed groups share a table that allocates on first insertion.
+  The activation threshold still applies only to phase 4.
+
 ## [v0.7.0](https://github.com/COMBINE-lab/caps-sa/releases/tag/v0.7.0) — 2026-08-13
 
 ### Added

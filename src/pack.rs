@@ -240,7 +240,7 @@ pub(crate) fn seed_params<S: Symbol>(text: &[S], policy: PackedPrefixSeedPolicy)
 ///
 /// `sa_w` and `lcp_w` are the caller's existing merge scratch buffers.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn seed_subarray<S: Symbol, I: Index, L: LimitProvider>(
+pub(crate) fn seed_subarray<S: Symbol, I: Index, L: LimitProvider, const REUSE: bool>(
     text: &[S],
     lp: &L,
     packer: &Packer,
@@ -251,6 +251,7 @@ pub(crate) fn seed_subarray<S: Symbol, I: Index, L: LimitProvider>(
     lcp_w: &mut [I],
     dispatch: LcpDispatch,
     task_local: bool,
+    mut memo: Option<&mut crate::lcp_memo::GeometricMemo>,
 ) {
     let len = sa.len();
     if len < 2 {
@@ -288,21 +289,38 @@ pub(crate) fn seed_subarray<S: Symbol, I: Index, L: LimitProvider>(
             // subarray once `p` reaches the worker count, and a rayon-splitting
             // merge inside such a task only adds scheduling on top of
             // parallelism that already saturates.
-            let sort = if task_local {
-                sample_sort::merge_sort_task_local
+            // Reborrow the chunk's table for each tied group. Reuse only
+            // exact matches in the original text. A packed key alone cannot
+            // prove how far a match extends.
+            if REUSE && task_local {
+                sample_sort::merge_sort_task_local_memoized(
+                    text,
+                    lp,
+                    &mut sa[i..j],
+                    &mut sa_w[i..j],
+                    &mut lcp[i..j],
+                    &mut lcp_w[i..j],
+                    usize::MAX,
+                    dispatch,
+                    memo.as_deref_mut(),
+                );
             } else {
-                sample_sort::merge_sort
-            };
-            sort(
-                text,
-                lp,
-                &mut sa[i..j],
-                &mut sa_w[i..j],
-                &mut lcp[i..j],
-                &mut lcp_w[i..j],
-                usize::MAX,
-                dispatch,
-            );
+                let sort = if task_local {
+                    sample_sort::merge_sort_task_local
+                } else {
+                    sample_sort::merge_sort
+                };
+                sort(
+                    text,
+                    lp,
+                    &mut sa[i..j],
+                    &mut sa_w[i..j],
+                    &mut lcp[i..j],
+                    &mut lcp_w[i..j],
+                    usize::MAX,
+                    dispatch,
+                );
+            }
         } else {
             lcp[i] = I::zero();
         }
@@ -320,7 +338,7 @@ pub(crate) fn seed_subarray<S: Symbol, I: Index, L: LimitProvider>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::limits::{PlainText, SegmentedText};
 
@@ -362,6 +380,74 @@ mod tests {
             .unwrap_or(cap)
     }
 
+    // Each repeated 16-symbol key occurs only twice. The pair must meet in
+    // the final merge regardless of how the unstable key sort orders ties.
+    pub(crate) fn repeated_chunk() -> Vec<u8> {
+        let mut state = 42;
+        let mut text: Vec<u8> = (0..4096).map(|_| (lcg(&mut state) % 4) as u8).collect();
+        text.extend_from_within(..);
+        text[8000] ^= 1;
+        text
+    }
+
+    #[test]
+    fn packed_groups_share_task_local_memo() {
+        let text = repeated_chunk();
+        let lp = StarSegmented {
+            inner: SegmentedText::from_lengths(text.len(), &[4096, 4096]),
+        };
+        let packer = seed_params(&text, PackedPrefixSeedPolicy::DenseAlphabetOnly).unwrap();
+        let mut memo = crate::lcp_memo::GeometricMemo::for_phase1(
+            crate::GeometricMemoizationConfig::default().into(),
+        );
+        let n = text.len();
+        let mut sa: Vec<u64> = (0..n as u64).collect();
+        let mut expected = sa.clone();
+        // Compute the expected order directly from the two input sequences.
+        let remaining = |p: usize| 4096 - p % 4096;
+        expected.sort_unstable_by(|&a, &b| {
+            let (a, b) = (a as usize, b as usize);
+            let cap = remaining(a).min(remaining(b));
+            text[a..a + cap]
+                .cmp(&text[b..b + cap])
+                .then(remaining(b).cmp(&remaining(a)))
+                .then(a.cmp(&b))
+        });
+        // At most two suffixes per key means at most one comparison per group.
+        // Any skipped symbols must therefore reuse an earlier group's interval.
+        let key = |p: u64| {
+            let p = p as usize;
+            packer.key_at_bounded(&text, p, lp.lim_at(p), BoundaryRank::LongerFirst)
+        };
+        assert!(expected.windows(3).all(|w| key(w[0]) != key(w[2])));
+        let mut lcp = vec![0; n];
+        seed_subarray::<_, _, _, true>(
+            &text,
+            &lp,
+            &packer,
+            BoundaryRank::LongerFirst,
+            &mut sa,
+            &mut lcp,
+            &mut vec![0; n],
+            &mut vec![0; n],
+            LcpDispatch::detect(),
+            true,
+            Some(&mut memo),
+        );
+        let stats = memo.finish();
+        assert!(stats.final_entries > 0);
+        assert!(stats.skipped_matches > 0, "no reuse across packed groups");
+        assert_eq!(sa, expected);
+        assert_eq!(lcp[0], 0);
+        for (pair, &common) in sa.windows(2).zip(&lcp[1..]) {
+            let (a, b) = (pair[0] as usize, pair[1] as usize);
+            assert_eq!(
+                common as usize,
+                naive_lcp(&text, a, b, remaining(a).min(remaining(b)))
+            );
+        }
+    }
+
     /// Sort `positions` with the seed, then check the result is a permutation
     /// in non-decreasing suffix order with an exact adjacent-LCP array under
     /// the provider's own comparator.
@@ -387,7 +473,7 @@ mod tests {
         let mut sa_w = vec![0u32; len];
         let mut lcp_w = vec![0u32; len];
         let dispatch = LcpDispatch::detect();
-        seed_subarray(
+        seed_subarray::<_, _, _, false>(
             text,
             lp,
             packer.as_ref().unwrap(),
@@ -398,6 +484,7 @@ mod tests {
             &mut lcp_w,
             dispatch,
             true,
+            None,
         );
 
         let mut seen = sa.clone();

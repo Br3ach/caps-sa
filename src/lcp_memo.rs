@@ -1,4 +1,4 @@
-//! Per-partition geometric memoization of exact LCP intervals.
+//! Geometric memoization of exact LCP intervals per subarray or partition.
 //!
 //! An entry `(delta, end) -> start` proves that positions on one text
 //! diagonal match on `[start, end)` and mismatch at `end`.  The mismatch is
@@ -13,7 +13,7 @@ const DEFAULT_MIN_LCP: usize = 1_024;
 const DEFAULT_CAPACITY: usize = 4_096;
 const DEFAULT_ACTIVATE_ENTRIES: usize = 64;
 
-/// Controls whether phase-4 LCP comparisons use geometric memoization.
+/// Controls whether LCP comparisons use geometric memoization.
 ///
 /// Memoization is disabled by default. Callers whose inputs contain many
 /// repeated long contexts can opt in with [`Self::Geometric`].
@@ -23,7 +23,8 @@ pub enum LcpMemoizationPolicy {
     /// Use the ordinary LCP-enhanced merge kernel without allocating a table.
     #[default]
     Disabled,
-    /// Learn and reuse exact LCP intervals within each partition cascade.
+    /// Learn and reuse exact LCP intervals in phase 4 partition cascades.
+    /// External phase 1 also requires `ExtMemOpts::phase1_memoization(true)`.
     Geometric(GeometricMemoizationConfig),
 }
 
@@ -47,8 +48,9 @@ impl From<GeometricMemoizationConfig> for LcpMemoizationPolicy {
 /// Tuning controls for [`LcpMemoizationPolicy::Geometric`].
 ///
 /// The defaults were selected on a complete ruSTAR-shaped GRCh38 plus GENCODE
-/// workload. Tables are local to a single phase-4 partition cascade and are
-/// dropped when that partition is emitted.
+/// workload. Each phase 4 partition cascade gets a separate table.
+/// With `phase1_memoization(true)`, the final merges of each task-local
+/// external phase 1 sort share one additional table.
 ///
 /// ```
 /// use caps_sa::{GeometricMemoizationConfig, LcpMemoizationPolicy};
@@ -104,8 +106,8 @@ impl GeometricMemoizationConfig {
         self
     }
 
-    /// Number of learned entries required before a partition starts looking
-    /// entries up.
+    /// Number of learned entries required for phase-4 activation.
+    /// Task-local phase 1 final merges probe immediately.
     pub const fn activate_after_entries(&self) -> usize {
         self.activate_after_entries.get()
     }
@@ -122,12 +124,12 @@ impl GeometricMemoizationConfig {
         self
     }
 
-    /// Hard entry bound for one phase-4 partition table.
+    /// Hard entry bound per table in either phase.
     pub const fn max_entries_per_partition(&self) -> usize {
         self.max_entries_per_partition.get()
     }
 
-    /// Return this configuration with a new per-partition entry bound.
+    /// Return this configuration with a new entry bound per table in either phase.
     ///
     pub const fn with_max_entries_per_partition(
         mut self,
@@ -144,7 +146,7 @@ impl Default for GeometricMemoizationConfig {
     }
 }
 
-/// Compact internal representation copied into the hot path once per build.
+/// Compact configuration for one task or partition table.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemoConfig {
     pub(crate) probe: usize,
@@ -245,7 +247,7 @@ struct MemoEntry {
     start: usize,
 }
 
-/// A bounded successor map local to one phase-4 partition cascade.
+/// A bounded successor map local to one chunk or partition cascade.
 pub(crate) struct GeometricMemo {
     config: MemoConfig,
     entries: Vec<MemoEntry>,
@@ -253,8 +255,20 @@ pub(crate) struct GeometricMemo {
 }
 
 impl GeometricMemo {
+    /// One final merge has no later cascade level to wait for. Allow
+    /// lookups immediately, while retaining the configured probe length,
+    /// minimum match length and entry cap. Phase 4 keeps its warmup.
+    pub(crate) fn for_phase1(mut config: MemoConfig) -> Self {
+        config.activate_entries = 0;
+        // Ordinary chunks may never admit an interval. Allocate on first insert.
+        Self::with_capacity(config, 0)
+    }
+
     pub(crate) fn new(config: MemoConfig) -> Self {
-        let initial_capacity = config.capacity.min(256);
+        Self::with_capacity(config, config.capacity.min(256))
+    }
+
+    fn with_capacity(config: MemoConfig, initial_capacity: usize) -> Self {
         Self {
             config,
             entries: Vec::with_capacity(initial_capacity),
@@ -688,7 +702,8 @@ impl GeometricMemo {
     }
 
     fn add_skipped<const STATS: bool>(&mut self, value: usize) {
-        if STATS {
+        // Unit tests also check reuse through the unprofiled phase-1 merge.
+        if STATS || cfg!(test) {
             self.stats.skipped_matches = self.stats.skipped_matches.saturating_add(value as u64);
         }
     }
@@ -728,6 +743,21 @@ mod tests {
         text[2_000] = b'C';
         text[5_000] = b'G';
         text
+    }
+
+    #[test]
+    fn phase1_allocates_only_for_admitted_intervals() {
+        let text = repeated_blocks();
+        let dispatch = LcpDispatch::detect();
+        let mut memo = GeometricMemo::for_phase1(config());
+        assert_eq!(memo.entries.capacity(), 0);
+        // A capped match has no proven mismatch and must not allocate.
+        assert_eq!(memo.lcp(&text, dispatch, 0, 3_000, 0, 512), 512);
+        assert_eq!(memo.entries.capacity(), 0);
+        assert_eq!(memo.lcp(&text, dispatch, 0, 3_000, 0, 2_500), 2_000);
+        assert_eq!(memo.entries.len(), 1);
+        assert_eq!(memo.lcp(&text, dispatch, 500, 3_500, 0, 2_000), 1_500);
+        assert!(memo.finish().skipped_matches > 0);
     }
 
     #[test]
@@ -825,6 +855,46 @@ mod tests {
             let want = naive_lcp(text, p + known, q + known, cap);
             let got = memo.lcp(text, dispatch, p, q, known, cap);
             assert_eq!(got, want, "p={p} q={q} known={known} cap={cap}");
+        }
+    }
+
+    #[test]
+    fn shifted_repeats_reuse_intervals_within_query_caps() {
+        use rand::{RngExt, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x5eed);
+        let mut text: Vec<i8> = (0..503).map(|_| rng.random_range(-2..=2)).collect();
+        text.extend_from_within(..);
+        text.extend_from_within(..);
+        // Give overlapping matches on several diagonals distinct mismatch endpoints.
+        text[888] ^= 1;
+        text[1987] ^= 1;
+        let dispatch = LcpDispatch::detect();
+        for capacity in [1, 7, 4096] {
+            let mut memo = GeometricMemo::for_phase1(MemoConfig {
+                probe: 4,
+                min_lcp: 8,
+                capacity,
+                activate_entries: 64,
+            });
+            for _ in 0..20_000 {
+                let mut p = rng.random_range(0..503usize);
+                let mut q = p + 503 * rng.random_range(1..=3);
+                if rng.random() {
+                    std::mem::swap(&mut p, &mut q);
+                }
+                let full = naive_lcp(&text, p, q, usize::MAX);
+                let known = rng.random_range(0..=full);
+                let cap = rng.random_range(0..=750.min(text.len() - p.max(q) - known));
+                let got = memo.lcp(&text, dispatch, p, q, known, cap);
+                assert_eq!(
+                    got,
+                    (full - known).min(cap),
+                    "p={p} q={q} known={known} cap={cap} capacity={capacity}"
+                );
+            }
+            let stats = memo.finish();
+            assert!(stats.final_entries <= capacity as u64);
+            assert!(stats.skipped_matches > 0, "no reuse at capacity {capacity}");
         }
     }
 
