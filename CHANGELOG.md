@@ -45,10 +45,9 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ### Changed
 
-- Add `phase1_memoization` for the final merges of task-local external
-  phase-1 sorts. Without this opt-in, `lcp_memoization` still affects only
-  phase 4. Packed groups share a table that allocates on first insertion.
-  The activation threshold still applies only to phase 4.
+- WGS enables geometric LCP memoization by default in phase 4 and in
+  task-local external phase 1 sorts. Packed groups share a table that
+  allocates on first insertion. Only phase 4 uses the activation threshold.
 - Reserve space for run boundaries before external phase 1 workers take
   bucket locks, even with memoization disabled. The initial requests
   share a 256 MiB budget. The vectors can still grow as needed.

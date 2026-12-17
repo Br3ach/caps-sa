@@ -1,8 +1,8 @@
 # Geometric LCP memoization design
 
 This document turns the endpoint construction in `LCP-memoization.pdf` into
-an opt-in policy for the production external-memory path. Each phase-1 task and
-phase-4 partition cascade can own a separate bounded table. The default
+a policy for the external-memory path. Each phase-1 task and
+phase-4 partition cascade can own a separate bounded table. The
 direct kernel requires no table allocation or per-comparison policy dispatch.
 
 ## Exact interval invariant
@@ -78,16 +78,26 @@ per-table cap bounds insertion shifts and total memory on adversarial input.
 
 ## Public policy and tunables
 
-Memoization is selected per construction through `ExtMemOpts` and remains
-disabled by default. Extend the geometric policy to phase 1 with an explicit opt-in.
+WGS enables geometric LCP memoization by default for task-local external
+phase 1 sorts and phase 4 partition merges. Each eligible subarray shares
+one table across its final merges, including across packed groups.
+Packed-prefix sorting remains a separate opt-in. The examples below use
+the WGS branch. The released 0.7.0 crate supports only opt-in phase 4
+memoization and has no `phase1_memoization` method.
 
 ```rust
-let opts = caps_sa::ExtMemOpts::default()
-    .lcp_memoization(caps_sa::LcpMemoizationPolicy::geometric());
+use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
 
-// Optional on the development branch. Unavailable in 0.7.0.
-// let opts = opts.phase1_memoization(true);
+let both = ExtMemOpts::default();
+// WGS only. Uncomment to keep phase 4 alone.
+// let phase4_only = ExtMemOpts::default().phase1_memoization(false);
+let direct = ExtMemOpts::default().lcp_memoization(LcpMemoizationPolicy::Disabled);
 ```
+
+With `ExtMemOpts::from_env()`, set `CAPS_SA_PHASE1_MEMO=0` to disable
+phase 1 only or `CAPS_SA_GEOMETRIC_MEMO=0` to disable both phases.
+The `caps_sa` CLI example uses `ExtMemOpts::default()` and does not
+read these two environment variables.
 
 The configuration is opaque and non-exhaustive. Its getters expose symbol
 probe, exact-LCP admission, phase 4 activation, and per-table entry limits.
@@ -102,9 +112,7 @@ measured defaults deliberately keep short comparisons on the direct path:
 | Entries per table | 4,096 | `CAPS_SA_MEMO_CAPACITY` |
 | Phase 4 entries learned before lookup | 64 | `CAPS_SA_MEMO_ACTIVATE_ENTRIES` |
 
-`ExtMemOpts::from_env()` recognizes `CAPS_SA_PHASE1_MEMO=1` to extend
-`CAPS_SA_GEOMETRIC_MEMO=1` to external phase 1. Environment
-variables are parsed only by that explicit constructor; `ExtMemOpts::default()`
+Environment variables are parsed only by that explicit constructor; `ExtMemOpts::default()`
 and the build itself never consult them for memoization policy. Invalid and
 zero-valued numeric overrides retain the defaults.
 
@@ -240,7 +248,7 @@ These measurements predate task-local phase 1 reuse. To evaluate its cost,
 compare the same input and packing policy with phase 4 memoization held
 fixed. Check total time as well as the separate sort and merge times.
 
-## Required evidence before default enablement
+## Evidence for evaluating upstream defaults
 
 1. Differential equality with direct LCP on randomized, generic-symbol,
    finite-context, segmented, and ruSTAR-shaped fixtures.

@@ -92,10 +92,10 @@ pub struct ExtMemOpts {
     /// second text-sized buffer.
     pub packed_prefix_seed: PackedPrefixSeedPolicy,
     /// Also apply the selected geometric policy to task-local external
-    /// phase-1 final merges. Disabled by default. Independent of packing.
+    /// phase-1 final merges. Enabled by default in WGS. Independent of packing.
     pub phase1_memoization: bool,
     /// Policy for reusing exact LCP intervals in phase-4 partition merges.
-    /// Disabled by default. See [`Self::phase1_memoization`] for phase 1.
+    /// Enabled by default in WGS. See [`Self::phase1_memoization`] for phase 1.
     pub lcp_memoization: LcpMemoizationPolicy,
     // Diagnostic-only implementation detail selected by `from_env()`. It is
     // intentionally not public API: counters are emitted to the profiling log
@@ -112,8 +112,8 @@ impl Default for ExtMemOpts {
             physical_file_count: 0,
             ordered_phase4_emit: false,
             packed_prefix_seed: PackedPrefixSeedPolicy::Disabled,
-            phase1_memoization: false,
-            lcp_memoization: LcpMemoizationPolicy::Disabled,
+            phase1_memoization: true,
+            lcp_memoization: LcpMemoizationPolicy::default(),
             collect_lcp_memoization_stats: false,
         }
     }
@@ -141,19 +141,17 @@ impl ExtMemOpts {
     ///   dense byte alphabet
     /// - `CAPS_SA_PACKED_PREFIX_REMAP_BYTES`: packed phase-1 keys with this
     ///   maximum ranked-text allocation
-    /// - `CAPS_SA_GEOMETRIC_MEMO=1|true|yes|on`: phase-4 geometric LCP memoization
-    /// - `CAPS_SA_PHASE1_MEMO=1|true|yes|on`: extend that policy to external phase 1
+    /// - `CAPS_SA_GEOMETRIC_MEMO=0|false|no|off`: disable both phases of memoization
+    /// - `CAPS_SA_PHASE1_MEMO=0|false|no|off`: disable only phase 1 memoization
     /// - `CAPS_SA_MEMO_PROBE`: ordinary symbols compared before table lookup
     /// - `CAPS_SA_MEMO_MIN_LCP`: minimum exact LCP admitted to the table
     /// - `CAPS_SA_MEMO_ACTIVATE_ENTRIES`: entries learned before phase-4 lookup
     /// - `CAPS_SA_MEMO_CAPACITY`: maximum entries per table
     /// - `CAPS_SA_MEMO_STATS=1|true|yes|on`: detailed phase-4 memoization counters
     ///
-    /// Invalid numeric overrides are ignored. Zero-valued count and
-    /// memoization overrides preserve their defaults; a zero remap budget is
-    /// valid and permits only already-dense inputs. Memoization tuning
-    /// variables take effect only when `CAPS_SA_GEOMETRIC_MEMO` enables the
-    /// policy.
+    /// Invalid overrides are ignored. Zero-valued numeric memoization
+    /// settings retain their defaults. A zero remap budget permits only
+    /// already-dense inputs. Tuning applies while the geometric policy is enabled.
     pub fn from_env() -> Self {
         let mut opts = Self::default();
         if let Some(dir) =
@@ -170,16 +168,16 @@ impl ExtMemOpts {
         if let Some(v) = read_env_usize("CAPS_SA_MAX_CONTEXT") {
             opts.max_context = v;
         }
-        if read_env_bool("CAPS_SA_ORDERED_PHASE4") {
+        if read_env_bool("CAPS_SA_ORDERED_PHASE4", false) {
             opts.ordered_phase4_emit = true;
         }
         if let Some(max_extra_bytes) = read_env_usize("CAPS_SA_PACKED_PREFIX_REMAP_BYTES") {
             opts.packed_prefix_seed = PackedPrefixSeedPolicy::remap(max_extra_bytes);
-        } else if read_env_bool("CAPS_SA_PACKED_PREFIX_SEED") {
+        } else if read_env_bool("CAPS_SA_PACKED_PREFIX_SEED", false) {
             opts.packed_prefix_seed = PackedPrefixSeedPolicy::DenseAlphabetOnly;
         }
-        opts.phase1_memoization = read_env_bool("CAPS_SA_PHASE1_MEMO");
-        if read_env_bool("CAPS_SA_GEOMETRIC_MEMO") {
+        opts.phase1_memoization = read_env_bool("CAPS_SA_PHASE1_MEMO", opts.phase1_memoization);
+        if read_env_bool("CAPS_SA_GEOMETRIC_MEMO", true) {
             let mut config = GeometricMemoizationConfig::default();
             if let Some(v) = read_env_nonzero_usize("CAPS_SA_MEMO_PROBE") {
                 config = config.with_probe_symbols(v);
@@ -194,8 +192,10 @@ impl ExtMemOpts {
                 config = config.with_max_entries_per_partition(v);
             }
             opts.lcp_memoization = LcpMemoizationPolicy::Geometric(config);
+        } else {
+            opts.lcp_memoization = LcpMemoizationPolicy::Disabled;
         }
-        opts.collect_lcp_memoization_stats = read_env_bool("CAPS_SA_MEMO_STATS");
+        opts.collect_lcp_memoization_stats = read_env_bool("CAPS_SA_MEMO_STATS", false);
         opts
     }
 
@@ -257,10 +257,12 @@ fn read_env_nonzero_usize(name: &str) -> Option<NonZeroUsize> {
     NonZeroUsize::new(read_env_usize(name)?)
 }
 
-fn read_env_bool(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+fn read_env_bool(name: &str, default: bool) -> bool {
+    match std::env::var(name).as_deref() {
+        Ok("1" | "true" | "yes" | "on") => true,
+        Ok("0" | "false" | "no" | "off") => false,
+        _ => default,
+    }
 }
 
 /// Error type for `try_*` builders whose output callback can return
@@ -2667,8 +2669,8 @@ mod tests {
                 .packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly);
             for (enabled, phase4) in [(false, false), (false, true), (true, false), (true, true)] {
                 let mut opts = opts.clone().phase1_memoization(enabled);
-                if phase4 {
-                    opts = opts.lcp_memoization(LcpMemoizationPolicy::geometric());
+                if !phase4 {
+                    opts = opts.lcp_memoization(LcpMemoizationPolicy::Disabled);
                 }
                 PACKED_REUSED.set(false);
                 let mut got = Vec::new();
@@ -2882,11 +2884,15 @@ mod tests {
     }
 
     #[test]
-    fn memoization_policy_defaults_to_disabled() {
+    fn wgs_enables_both_memoization_phases_by_default() {
         let opts = ExtMemOpts::default();
         assert_eq!(opts.packed_prefix_seed, PackedPrefixSeedPolicy::Disabled);
-        assert!(!opts.phase1_memoization);
-        assert_eq!(opts.lcp_memoization, LcpMemoizationPolicy::Disabled);
+        assert!(opts.phase1_memoization);
+        assert_eq!(opts.lcp_memoization, LcpMemoizationPolicy::geometric());
+        assert_eq!(LcpMemoizationPolicy::default(), opts.lcp_memoization);
+        let work = ExtMemOpts::with_work_dir(".");
+        assert!(work.phase1_memoization);
+        assert_eq!(work.lcp_memoization, opts.lcp_memoization);
         assert!(!opts.collect_lcp_memoization_stats);
 
         let config = GeometricMemoizationConfig::default();
@@ -3024,9 +3030,9 @@ mod tests {
     }
 
     #[test]
-    fn phase1_opt_in_does_not_change_packing_or_phase4() {
+    fn phase1_switch_does_not_change_packing_or_phase4() {
         check_env_cases(
-            "phase1_opt_in_does_not_change_packing_or_phase4",
+            "phase1_switch_does_not_change_packing_or_phase4",
             8,
             |child, bits| {
                 let keys = [
@@ -3048,6 +3054,42 @@ mod tests {
                     opts.packed_prefix_seed != PackedPrefixSeedPolicy::Disabled,
                     bits & 4 != 0
                 );
+            },
+        );
+    }
+
+    #[test]
+    fn from_env_preserves_wgs_defaults_and_honors_opt_outs() {
+        check_env_cases(
+            "from_env_preserves_wgs_defaults_and_honors_opt_outs",
+            5,
+            |child, case| match case {
+                0 => {}
+                1 => {
+                    child.env("CAPS_SA_PHASE1_MEMO", "off");
+                }
+                2 => {
+                    child.env("CAPS_SA_GEOMETRIC_MEMO", "false");
+                }
+                3 => {
+                    child.env("CAPS_SA_GEOMETRIC_MEMO", "invalid");
+                    child.env("CAPS_SA_PHASE1_MEMO", "invalid");
+                }
+                _ => {
+                    child.env("CAPS_SA_MEMO_PROBE", "32");
+                }
+            },
+            |opts, case| {
+                assert_eq!(opts.phase1_memoization, case != 1);
+                let expected = match case {
+                    2 => LcpMemoizationPolicy::Disabled,
+                    4 => GeometricMemoizationConfig::default()
+                        .with_probe_symbols(NonZeroUsize::new(32).unwrap())
+                        .into(),
+                    _ => LcpMemoizationPolicy::geometric(),
+                };
+                assert_eq!(opts.lcp_memoization, expected);
+                assert_eq!(opts.packed_prefix_seed, PackedPrefixSeedPolicy::Disabled);
             },
         );
     }

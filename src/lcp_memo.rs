@@ -15,17 +15,22 @@ const DEFAULT_ACTIVATE_ENTRIES: usize = 64;
 
 /// Controls whether LCP comparisons use geometric memoization.
 ///
-/// Memoization is disabled by default. Callers whose inputs contain many
-/// repeated long contexts can opt in with [`Self::Geometric`].
+/// WGS defaults to [`Self::geometric`]. Select [`Self::Disabled`] for
+/// direct comparisons in both phases.
 #[non_exhaustive]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LcpMemoizationPolicy {
     /// Use the ordinary LCP-enhanced merge kernel without allocating a table.
-    #[default]
     Disabled,
     /// Learn and reuse exact LCP intervals in phase 4 partition cascades.
-    /// External phase 1 also requires `ExtMemOpts::phase1_memoization(true)`.
+    /// WGS also enables external phase 1 unless `phase1_memoization` is false.
     Geometric(GeometricMemoizationConfig),
+}
+
+impl Default for LcpMemoizationPolicy {
+    fn default() -> Self {
+        Self::geometric()
+    }
 }
 
 impl LcpMemoizationPolicy {

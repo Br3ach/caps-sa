@@ -81,8 +81,8 @@ Sample-sort / external-memory tuning. `Default::default()` is tuned for genome-s
 | `physical_file_count` | `0` → auto | Requests one file per Rayon worker by default. The pool uses at most one file per partition, including when `CAPS_SA_N_PHYS` overrides the option. |
 | `ordered_phase4_emit` | `false` | Opt into ordered emission. Standalone callers overlap a helper merge of up to `4 × workers` partitions with caller-thread emission. Calls from a Rayon worker merge sub-batches of up to `workers` partitions on that worker's current pool. If a partition merge fails on the worker route, no positions from that sub-batch are emitted. A callback failure on either route may follow an emitted prefix. A standalone merge failure can also follow an already emitted prefix. |
 | `packed_prefix_seed` | `Disabled` | Optional fixed-depth packed-key seed for external-memory phase 1. `DenseAlphabetOnly` adds no text-sized copy. |
-| `phase1_memoization` | `false` | Extend the selected geometric policy to task-local external phase 1. |
-| `lcp_memoization` | `Disabled` | Exact long-LCP reuse for phase 4. `LcpMemoizationPolicy::geometric()` selects the GRCh38-tuned defaults. |
+| `phase1_memoization` | `true` | Extend the selected geometric policy to task-local external phase 1. |
+| `lcp_memoization` | `Geometric` | The geometric policy enables phase 4 reuse. `Disabled` turns off reuse in both phases. |
 
 `ExtMemOpts` is non-exhaustive. Construct it with `default()` or `from_env()`
 and use its builder methods rather than an external struct literal.
@@ -146,25 +146,34 @@ remap budget. The latter takes precedence when both are set.
 
 #### Geometric LCP memoization
 
-Phase 1 reuse is available on the development branch. It requires geometric
-memoization and an explicit opt-in.
+WGS enables geometric LCP memoization by default for task-local external
+phase 1 sorts and phase 4 partition merges. Each eligible subarray shares
+one table across its final merges, including across packed groups.
+Packed-prefix sorting remains a separate opt-in. The examples below use
+the WGS branch. The released 0.7.0 crate supports only opt-in phase 4
+memoization and has no `phase1_memoization` method.
+
+```rust
+use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
+
+let both = ExtMemOpts::default();
+// WGS only. Uncomment to keep phase 4 alone.
+// let phase4_only = ExtMemOpts::default().phase1_memoization(false);
+let direct = ExtMemOpts::default().lcp_memoization(LcpMemoizationPolicy::Disabled);
+```
+
+With `ExtMemOpts::from_env()`, set `CAPS_SA_PHASE1_MEMO=0` to disable
+phase 1 only or `CAPS_SA_GEOMETRIC_MEMO=0` to disable both phases.
+The `caps_sa` CLI example uses `ExtMemOpts::default()` and does not
+read these two environment variables.
+
 External phase 1 uses one table per subarray when there are at least as
 many subarrays as Rayon workers. The final merges
 of equal packed-key groups share that table. With packing disabled, the
 subarray's final merge uses it directly. Smaller recursive merges and
 phase 1 of in-memory sample sort use direct comparisons.
 
-Phase 4 uses one table per partition in both sample-sort builders:
-
-```rust
-use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
-
-let opts = ExtMemOpts::default()
-    .lcp_memoization(LcpMemoizationPolicy::geometric());
-
-// Optional on the development branch. Unavailable in 0.7.0.
-// let opts = opts.phase1_memoization(true);
-```
+Phase 4 uses one table per partition in both sample-sort builders.
 
 For explicit tuning, pass a `GeometricMemoizationConfig` directly. The
 configuration is opaque and non-exhaustive; use its getters and `with_*`
@@ -187,9 +196,6 @@ let opts = ExtMemOpts::default().lcp_memoization(memo);
 | `activate_after_entries` | 64 | Entries required before phase 4 lookup. Phase 1 can reuse the first entry immediately. |
 | `max_entries_per_partition` | 4,096 | Maximum entries per phase 1 task or phase 4 partition table. |
 
-For `ExtMemOpts::from_env()`, set `CAPS_SA_GEOMETRIC_MEMO=1` for phase 4.
-On the development branch, also set `CAPS_SA_PHASE1_MEMO=1` to extend
-it to external phase 1.
 Tuning variables include `CAPS_SA_MEMO_PROBE`,
 `CAPS_SA_MEMO_MIN_LCP`, `CAPS_SA_MEMO_ACTIVATE_ENTRIES`, and
 `CAPS_SA_MEMO_CAPACITY`. `ExtMemOpts::default()` never reads them.
