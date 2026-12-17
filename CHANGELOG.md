@@ -30,11 +30,9 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 
 ### Added
 
-- Opt-in `PackedPrefixSeedPolicy` for seeding external-memory phase-1 sorts
-  with segment-aware fixed-depth `u64` prefix keys. The default is
-  `Disabled`; `DenseAlphabetOnly` never allocates a second text-sized buffer,
-  while `remap(max_extra_bytes)` explicitly bounds an order-preserving ranked
-  copy for gapped byte alphabets.
+- WGS defaults to `PackedPrefixSeedPolicy::DenseAlphabetOnly` for
+  external phase 1. Gapped alphabets still require an explicit remap
+  budget to use packed keys. Select `Disabled` for comparison sorting.
 - `LimitProvider::boundary_rank()` and `BoundaryRank` let a provider declare
   whether segment ends sort below or above real symbols. This semantic
   capability is separate from the `ExtMemOpts` activation policy and defaults

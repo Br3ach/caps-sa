@@ -29,7 +29,8 @@ use rayon::prelude::*;
 /// Whether the external-memory phase-1 sort may start from fixed-depth packed
 /// prefix keys.
 ///
-/// The seed is deliberately opt-in. It adds one `(u64, I)` key record per
+/// WGS defaults to [`Self::DenseAlphabetOnly`]. The alphabet check scans
+/// the whole text, even for subsets. Packing adds one `(u64, I)` record per
 /// selected suffix in every active phase-1 task, and it is useful only when
 /// the text is byte-valued, comparisons are unbounded, and the
 /// [`LimitProvider`] declares a representable [`BoundaryRank`]. Ineligible
@@ -40,7 +41,6 @@ use rayon::prelude::*;
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum PackedPrefixSeedPolicy {
     /// Use the ordinary comparison-based phase-1 sort.
-    #[default]
     Disabled,
     /// Use packed keys only when the byte values occurring in the text are
     /// already the dense range `0..alphabet_size`.
@@ -48,6 +48,7 @@ pub enum PackedPrefixSeedPolicy {
     /// This mode never allocates a second text-sized buffer. It is the
     /// recommended mode for pre-encoded genomic text such as ruSTAR's
     /// `A=0, C=1, G=2, T=3, N=4, spacer=5` representation.
+    #[default]
     DenseAlphabetOnly,
     /// Permit an order-preserving dense copy for a gapped byte alphabet, but
     /// only when its exact text-length allocation fits `max_extra_bytes`.

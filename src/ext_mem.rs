@@ -87,9 +87,8 @@ pub struct ExtMemOpts {
     /// residency.
     pub ordered_phase4_emit: bool,
     /// Policy for seeding external-memory phase 1 with fixed-depth packed
-    /// prefix keys. Disabled by default; pre-encoded dense byte texts can opt
-    /// into [`PackedPrefixSeedPolicy::DenseAlphabetOnly`] without allocating a
-    /// second text-sized buffer.
+    /// prefix keys. WGS defaults to [`PackedPrefixSeedPolicy::DenseAlphabetOnly`],
+    /// which avoids a second text-sized buffer.
     pub packed_prefix_seed: PackedPrefixSeedPolicy,
     /// Also apply the selected geometric policy to task-local external
     /// phase-1 final merges. Enabled by default in WGS. Independent of packing.
@@ -111,7 +110,7 @@ impl Default for ExtMemOpts {
             work_dir: std::env::temp_dir(),
             physical_file_count: 0,
             ordered_phase4_emit: false,
-            packed_prefix_seed: PackedPrefixSeedPolicy::Disabled,
+            packed_prefix_seed: PackedPrefixSeedPolicy::default(),
             phase1_memoization: true,
             lcp_memoization: LcpMemoizationPolicy::default(),
             collect_lcp_memoization_stats: false,
@@ -137,10 +136,9 @@ impl ExtMemOpts {
     /// - `CAPS_SA_N_PHYS`: physical backing-file count
     /// - `CAPS_SA_MAX_CONTEXT`: LCP comparison cap
     /// - `CAPS_SA_ORDERED_PHASE4=1|true|yes|on`: bounded ordered phase-4 emit
-    /// - `CAPS_SA_PACKED_PREFIX_SEED=1|true|yes|on`: packed phase-1 keys for a
-    ///   dense byte alphabet
-    /// - `CAPS_SA_PACKED_PREFIX_REMAP_BYTES`: packed phase-1 keys with this
-    ///   maximum ranked-text allocation
+    /// - `CAPS_SA_PACKED_PREFIX_SEED=0|false|no|off`: disable dense phase-1 keys
+    /// - `CAPS_SA_PACKED_PREFIX_REMAP_BYTES`: explicit ranked-text budget.
+    ///   A valid budget, including zero, takes precedence over the seed switch.
     /// - `CAPS_SA_GEOMETRIC_MEMO=0|false|no|off`: disable both phases of memoization
     /// - `CAPS_SA_PHASE1_MEMO=0|false|no|off`: disable only phase 1 memoization
     /// - `CAPS_SA_MEMO_PROBE`: ordinary symbols compared before table lookup
@@ -173,8 +171,8 @@ impl ExtMemOpts {
         }
         if let Some(max_extra_bytes) = read_env_usize("CAPS_SA_PACKED_PREFIX_REMAP_BYTES") {
             opts.packed_prefix_seed = PackedPrefixSeedPolicy::remap(max_extra_bytes);
-        } else if read_env_bool("CAPS_SA_PACKED_PREFIX_SEED", false) {
-            opts.packed_prefix_seed = PackedPrefixSeedPolicy::DenseAlphabetOnly;
+        } else if !read_env_bool("CAPS_SA_PACKED_PREFIX_SEED", true) {
+            opts.packed_prefix_seed = PackedPrefixSeedPolicy::Disabled;
         }
         opts.phase1_memoization = read_env_bool("CAPS_SA_PHASE1_MEMO", opts.phase1_memoization);
         if read_env_bool("CAPS_SA_GEOMETRIC_MEMO", true) {
@@ -1518,7 +1516,7 @@ fn packed_prefix_seed_params<S: Symbol, L: LimitProvider>(
     }
 
     // `boundary_rank` is a semantic capability declaration, not the enable
-    // switch. Ask only after the caller has opted in and all cheap generic
+    // switch. Ask only when the policy permits packing and all cheap generic
     // eligibility checks pass; then scan the alphabet at most once.
     let rank = lp.boundary_rank()?;
     let packer = crate::pack::seed_params(text, opts.packed_prefix_seed)?;
@@ -2665,8 +2663,7 @@ mod tests {
             let dir = tempdir().unwrap();
             let opts = ExtMemOpts::default()
                 .work_dir(dir.path())
-                .subproblem_count(1)
-                .packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly);
+                .subproblem_count(1);
             for (enabled, phase4) in [(false, false), (false, true), (true, false), (true, true)] {
                 let mut opts = opts.clone().phase1_memoization(enabled);
                 if !phase4 {
@@ -2884,13 +2881,18 @@ mod tests {
     }
 
     #[test]
-    fn wgs_enables_both_memoization_phases_by_default() {
+    fn wgs_defaults_to_dense_packing_and_both_memoization_phases() {
         let opts = ExtMemOpts::default();
-        assert_eq!(opts.packed_prefix_seed, PackedPrefixSeedPolicy::Disabled);
+        assert_eq!(
+            opts.packed_prefix_seed,
+            PackedPrefixSeedPolicy::DenseAlphabetOnly
+        );
+        assert_eq!(PackedPrefixSeedPolicy::default(), opts.packed_prefix_seed);
         assert!(opts.phase1_memoization);
         assert_eq!(opts.lcp_memoization, LcpMemoizationPolicy::geometric());
         assert_eq!(LcpMemoizationPolicy::default(), opts.lcp_memoization);
         let work = ExtMemOpts::with_work_dir(".");
+        assert_eq!(work.packed_prefix_seed, opts.packed_prefix_seed);
         assert!(work.phase1_memoization);
         assert_eq!(work.lcp_memoization, opts.lcp_memoization);
         assert!(!opts.collect_lcp_memoization_stats);
@@ -2909,37 +2911,29 @@ mod tests {
     #[test]
     fn packed_seed_policy_matches_direct_external_output() {
         let dense: Vec<u8> = (0..4096).map(|i| ((i * 17 + i / 13) % 6) as u8).collect();
-        let direct = ext_mem_sa(&dense, 17);
-
-        let dir = tempdir().unwrap();
-        let opts = ExtMemOpts::default()
-            .subproblem_count(17)
-            .physical_file_count(1)
-            .work_dir(dir.path())
-            .packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly);
-        let mut seeded = Vec::with_capacity(dense.len());
-        build_ext_mem(&dense, &opts, |pos| {
-            seeded.push(pos);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(seeded, direct);
-
         let gapped: Vec<u8> = dense.iter().map(|&b| b.saturating_mul(17)).collect();
-        let direct = ext_mem_sa(&gapped, 17);
         let dir = tempdir().unwrap();
         let opts = ExtMemOpts::default()
             .subproblem_count(17)
             .physical_file_count(1)
-            .work_dir(dir.path())
-            .packed_prefix_seed(PackedPrefixSeedPolicy::remap(gapped.len()));
-        let mut seeded = Vec::with_capacity(gapped.len());
-        build_ext_mem(&gapped, &opts, |pos| {
-            seeded.push(pos);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(seeded, direct);
+            .work_dir(dir.path());
+        let direct = opts
+            .clone()
+            .packed_prefix_seed(PackedPrefixSeedPolicy::Disabled);
+        let sort = |text: &[u8], opts: &ExtMemOpts| {
+            let mut out = Vec::with_capacity(text.len());
+            build_ext_mem(text, opts, |pos| {
+                out.push(pos);
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+        assert_eq!(sort(&dense, &opts), sort(&dense, &direct));
+        let expected = sort(&gapped, &direct);
+        assert_eq!(sort(&gapped, &opts), expected);
+        let remap = opts.packed_prefix_seed(PackedPrefixSeedPolicy::remap(gapped.len()));
+        assert_eq!(sort(&gapped, &remap), expected);
     }
 
     #[test]
@@ -2957,16 +2951,16 @@ mod tests {
 
         let text = [0u8, 1, 2, 3];
         let lp = UnexpectedRank(text.len());
-        assert!(packed_prefix_seed_params(&text, &lp, &ExtMemOpts::default()).is_none());
+        let enabled = ExtMemOpts::default();
+        let disabled = enabled
+            .clone()
+            .packed_prefix_seed(PackedPrefixSeedPolicy::Disabled);
+        assert!(packed_prefix_seed_params(&text, &lp, &disabled).is_none());
 
-        let finite = ExtMemOpts::default()
-            .max_context(3)
-            .packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly);
+        let finite = enabled.clone().max_context(3);
         assert!(packed_prefix_seed_params(&text, &lp, &finite).is_none());
 
         let signed = [0i8, 1, 2, 3];
-        let enabled =
-            ExtMemOpts::default().packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly);
         assert!(packed_prefix_seed_params(&signed, &lp, &enabled).is_none());
 
         #[cfg(target_pointer_width = "64")]
@@ -2992,18 +2986,26 @@ mod tests {
     fn from_env_parses_packed_seed_policy() {
         check_env_cases(
             "from_env_parses_packed_seed_policy",
-            3,
+            5,
             |child, case| {
-                child.env("CAPS_SA_PACKED_PREFIX_SEED", "true");
-                if let Some(budget) = [None, Some("12345"), Some("0")][case] {
+                let (seed, budget) = [
+                    ("true", None),
+                    ("true", Some("12345")),
+                    ("off", Some("0")),
+                    ("off", None),
+                    ("invalid", None),
+                ][case];
+                child.env("CAPS_SA_PACKED_PREFIX_SEED", seed);
+                if let Some(budget) = budget {
                     child.env("CAPS_SA_PACKED_PREFIX_REMAP_BYTES", budget);
                 }
             },
             |opts, case| {
                 let expected = match case {
-                    0 => PackedPrefixSeedPolicy::DenseAlphabetOnly,
                     1 => PackedPrefixSeedPolicy::remap(12_345),
-                    _ => PackedPrefixSeedPolicy::remap(0),
+                    2 => PackedPrefixSeedPolicy::remap(0),
+                    3 => PackedPrefixSeedPolicy::Disabled,
+                    _ => PackedPrefixSeedPolicy::DenseAlphabetOnly,
                 };
                 assert_eq!(opts.packed_prefix_seed, expected);
             },
@@ -3089,7 +3091,10 @@ mod tests {
                     _ => LcpMemoizationPolicy::geometric(),
                 };
                 assert_eq!(opts.lcp_memoization, expected);
-                assert_eq!(opts.packed_prefix_seed, PackedPrefixSeedPolicy::Disabled);
+                assert_eq!(
+                    opts.packed_prefix_seed,
+                    PackedPrefixSeedPolicy::DenseAlphabetOnly
+                );
             },
         );
     }

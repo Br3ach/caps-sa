@@ -81,7 +81,7 @@ per-table cap bounds insertion shifts and total memory on adversarial input.
 WGS enables geometric LCP memoization by default for task-local external
 phase 1 sorts and phase 4 partition merges. Each eligible subarray shares
 one table across its final merges, including across packed groups.
-Packed-prefix sorting remains a separate opt-in. The examples below use
+Dense packing is enabled independently. The examples below use
 the WGS branch. The released 0.7.0 crate supports only opt-in phase 4
 memoization and has no `phase1_memoization` method.
 
@@ -91,7 +91,7 @@ use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
 let both = ExtMemOpts::default();
 // WGS only. Uncomment to keep phase 4 alone.
 // let phase4_only = ExtMemOpts::default().phase1_memoization(false);
-let direct = ExtMemOpts::default().lcp_memoization(LcpMemoizationPolicy::Disabled);
+let no_memo = ExtMemOpts::default().lcp_memoization(LcpMemoizationPolicy::Disabled);
 ```
 
 With `ExtMemOpts::from_env()`, set `CAPS_SA_PHASE1_MEMO=0` to disable

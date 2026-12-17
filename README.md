@@ -72,15 +72,15 @@ build_ext_mem(b"banana", &opts, |p| {
 assert_eq!(sa, [5, 3, 1, 0, 4, 2]);
 ```
 
-Byte-valued workloads can optionally seed each external-memory phase-1 sort
-with a fixed-depth packed prefix key. Pre-encoded dense alphabets use no
-text-sized copy:
+WGS uses packed prefix keys by default in external phase 1 when the
+observed bytes form a dense alphabet starting at zero. This avoids a
+ranked copy of the text. To disable packing on the WGS branch, use
 
 ```rust
 use caps_sa::{ExtMemOpts, PackedPrefixSeedPolicy};
 
 let opts = ExtMemOpts::default()
-    .packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly);
+    .packed_prefix_seed(PackedPrefixSeedPolicy::Disabled);
 ```
 
 The seed requires unbounded comparisons and a `LimitProvider` whose
@@ -92,7 +92,7 @@ alphabets fall back to the comparison sort. External builds with explicit
 positions also use comparison sort at exactly 2^32 symbols. This keeps
 common prefix lengths representable even when sampling repeats a position.
 
-The policy is disabled by default because each active task additionally holds
+The alphabet check scans the whole text even for a subset. Each active task holds
 one `(u64, I)` key record per selected suffix in its subarray. A gapped byte
 alphabet can use `PackedPrefixSeedPolicy::remap(max_extra_bytes)`, which makes
 the possible text-sized ranked copy explicit and declines it when the budget
@@ -101,7 +101,7 @@ is insufficient.
 WGS enables geometric LCP memoization by default for task-local external
 phase 1 sorts and phase 4 partition merges. Each eligible subarray shares
 one table across its final merges, including across packed groups.
-Packed-prefix sorting remains a separate opt-in. The examples below use
+Dense packing is enabled independently. The examples below use
 the WGS branch. The released 0.7.0 crate supports only opt-in phase 4
 memoization and has no `phase1_memoization` method.
 
@@ -111,7 +111,7 @@ use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
 let both = ExtMemOpts::default();
 // WGS only. Uncomment to keep phase 4 alone.
 // let phase4_only = ExtMemOpts::default().phase1_memoization(false);
-let direct = ExtMemOpts::default().lcp_memoization(LcpMemoizationPolicy::Disabled);
+let no_memo = ExtMemOpts::default().lcp_memoization(LcpMemoizationPolicy::Disabled);
 ```
 
 With `ExtMemOpts::from_env()`, set `CAPS_SA_PHASE1_MEMO=0` to disable

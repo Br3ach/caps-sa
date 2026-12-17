@@ -80,7 +80,7 @@ Sample-sort / external-memory tuning. `Default::default()` is tuned for genome-s
 | `work_dir` | `std::env::temp_dir()` | Directory for the temporary bucket files. |
 | `physical_file_count` | `0` → auto | Requests one file per Rayon worker by default. The pool uses at most one file per partition, including when `CAPS_SA_N_PHYS` overrides the option. |
 | `ordered_phase4_emit` | `false` | Opt into ordered emission. Standalone callers overlap a helper merge of up to `4 × workers` partitions with caller-thread emission. Calls from a Rayon worker merge sub-batches of up to `workers` partitions on that worker's current pool. If a partition merge fails on the worker route, no positions from that sub-batch are emitted. A callback failure on either route may follow an emitted prefix. A standalone merge failure can also follow an already emitted prefix. |
-| `packed_prefix_seed` | `Disabled` | Optional fixed-depth packed-key seed for external-memory phase 1. `DenseAlphabetOnly` adds no text-sized copy. |
+| `packed_prefix_seed` | `DenseAlphabetOnly` | Pack eligible byte inputs in external phase 1 without a ranked copy. |
 | `phase1_memoization` | `true` | Extend the selected geometric policy to task-local external phase 1. |
 | `lcp_memoization` | `Geometric` | The geometric policy enables phase 4 reuse. `Disabled` turns off reuse in both phases. |
 
@@ -91,15 +91,15 @@ The `CAPS_SA_N_PHYS` environment variable overrides `physical_file_count` for on
 
 #### Packed-prefix phase-1 seed
 
-Packed-prefix seeding is an external-memory-only, opt-in acceleration for byte
-texts. The safe mode expects symbols already encoded as the dense range
-`0..alphabet_size`:
+WGS uses packed prefix keys by default in external phase 1 when the
+observed bytes form a dense alphabet starting at zero. This avoids a
+ranked copy of the text. To disable packing on the WGS branch, use
 
 ```rust
 use caps_sa::{ExtMemOpts, PackedPrefixSeedPolicy};
 
 let opts = ExtMemOpts::default()
-    .packed_prefix_seed(PackedPrefixSeedPolicy::DenseAlphabetOnly);
+    .packed_prefix_seed(PackedPrefixSeedPolicy::Disabled);
 ```
 
 Each selected suffix receives a segment-bounded `u64` key. The key decides
@@ -137,19 +137,20 @@ dense copy only if its exact text-length allocation fits the supplied budget.
 Allocation failure or an insufficient budget falls back to comparison sort.
 Dense inputs avoid the copy under both policies.
 
-Phase 1 additionally holds one `(u64, I)` record per selected suffix in each
-active subarray.
+The alphabet check scans the whole text even for a subset. Each active
+packed sort holds one `(u64, I)` record per selected suffix in its subarray.
 
-`ExtMemOpts::from_env()` recognizes `CAPS_SA_PACKED_PREFIX_SEED` for the
-dense-only policy and `CAPS_SA_PACKED_PREFIX_REMAP_BYTES` for an explicit
-remap budget. The latter takes precedence when both are set.
+For `ExtMemOpts::from_env()`, set `CAPS_SA_PACKED_PREFIX_SEED=0` and leave
+`CAPS_SA_PACKED_PREFIX_REMAP_BYTES` unset to disable packing. A valid
+remap budget always takes precedence. A zero budget still packs dense
+alphabets. The `caps_sa` CLI example uses `ExtMemOpts::default()`.
 
 #### Geometric LCP memoization
 
 WGS enables geometric LCP memoization by default for task-local external
 phase 1 sorts and phase 4 partition merges. Each eligible subarray shares
 one table across its final merges, including across packed groups.
-Packed-prefix sorting remains a separate opt-in. The examples below use
+Dense packing is enabled independently. The examples below use
 the WGS branch. The released 0.7.0 crate supports only opt-in phase 4
 memoization and has no `phase1_memoization` method.
 
@@ -159,7 +160,7 @@ use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
 let both = ExtMemOpts::default();
 // WGS only. Uncomment to keep phase 4 alone.
 // let phase4_only = ExtMemOpts::default().phase1_memoization(false);
-let direct = ExtMemOpts::default().lcp_memoization(LcpMemoizationPolicy::Disabled);
+let no_memo = ExtMemOpts::default().lcp_memoization(LcpMemoizationPolicy::Disabled);
 ```
 
 With `ExtMemOpts::from_env()`, set `CAPS_SA_PHASE1_MEMO=0` to disable

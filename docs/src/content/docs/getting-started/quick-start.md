@@ -43,7 +43,7 @@ out.flush()?;
 ### Long repeated contexts in WGS
 
 WGS enables geometric LCP memoization by default for task-local external
-phase 1 sorts and phase 4 merges. Packing remains independent. See
+phase 1 sorts and phase 4 merges. Dense byte inputs also use packed keys by default when eligible. See
 [the API](/caps-sa/reference/api/#geometric-lcp-memoization) for overrides.
 
 ## Library: sort only a subset
