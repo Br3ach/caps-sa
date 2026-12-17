@@ -625,6 +625,8 @@ where
     ));
 
     let t = Instant::now();
+    // On AVX-512, use the masked tail for sorting and pivot searches
+    // even with reuse off. Presampling and phase 4 keep the original dispatch.
     let mut partition_buckets = phase1_sort_and_distribute::<S, I, L, _, _>(
         text,
         lp,
@@ -632,7 +634,7 @@ where
         &pivots,
         p,
         opts,
-        dispatch,
+        LcpDispatch::for_sort(),
         part_factory,
     )?;
     profile_log(&format!(

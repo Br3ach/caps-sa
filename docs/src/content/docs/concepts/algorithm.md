@@ -70,7 +70,7 @@ See [the API](/caps-sa/reference/api/#geometric-lcp-memoization) for settings.
 
 ## The SIMD LCP kernel
 
-Every path shares one LCP routine, selected once per build via `LcpDispatch::detect()` and threaded into the inner loop as a function pointer — no per-call feature detection. The dispatch ladder is **AVX-512BW hybrid → AVX2 → NEON → scalar**.
+The sorter selects an LCP function pointer outside the comparison loop. On AVX-512BW CPUs, external phase 1 uses masked loads for the remaining bytes during sorting and pivot searches. Presampling and phase 4 keep the original tail routine. The dispatch ladder is **AVX-512BW hybrid → AVX2 → NEON → scalar**.
 
 A single byte-level SIMD compare backs **every symbol width**: an AVX-512 byte-compare followed by `byte_lcp / size_of::<S>()` recovers the symbol-LCP for `u16`, `u32`, `[u8; 3]`, `u64`, and any other `Symbol`. Measured on a Zen 5 host this lifts the LCP function from ~200 ms scalar to **4–29 ms** across widths (7× on `u64` up to 45× on `u8` for a 1 M-symbol long-LCP microbenchmark).
 

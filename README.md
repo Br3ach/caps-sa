@@ -33,11 +33,10 @@ kernel:
 | External-memory, disk-spilling sample-sort            | `build_ext_mem`                      |
 | Any of the three above, restricted to a subset        | `*_for_positions`                    |
 
-All four paths share the same SIMD LCP fast path (AVX-512BW hybrid →
-AVX2 → NEON → scalar), selected once per build entry via
-`LcpDispatch::detect()` and threaded into the inner loop as a function
-pointer — no per-call feature-detect overhead. The same byte-level
-SIMD function backs **every symbol width** via a byte-view dispatch in
+All four paths select the SIMD LCP routine outside the comparison loop
+(AVX-512BW hybrid → AVX2 → NEON → scalar). On AVX-512BW CPUs, external
+phase 1 uses masked loads for short tails, even with memoization off.
+The same byte-level SIMD function backs **every symbol width** via a byte-view dispatch in
 `LcpDispatch::lcp<S: Symbol>`: a single AVX-512 byte-compare followed
 by `byte_lcp / size_of::<S>()` recovers the symbol-LCP for `u16`,
 `u32`, `[u8; 3]`, `u64`, and any other `Symbol`. Measured on a Zen 5

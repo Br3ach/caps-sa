@@ -52,6 +52,9 @@ Release notes for the [`caps-sa`](https://crates.io/crates/caps-sa) crate.
 - Reserve space for run boundaries before external phase 1 workers take
   bucket locks, even with memoization disabled. The initial requests
   share a 256 MiB budget. The vectors can still grow as needed.
+- Use masked AVX-512BW loads for short tails in external phase 1 sorts
+  and pivot searches, independently of memoization. Phase 4 keeps its
+  existing comparison routine.
 
 ## [v0.7.0](https://github.com/COMBINE-lab/caps-sa/releases/tag/v0.7.0) — 2026-08-13
 
