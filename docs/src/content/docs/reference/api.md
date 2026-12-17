@@ -218,11 +218,22 @@ let seg = SegmentedText::from_ends(text.len(), vec![100, 150, 370]);
 build_ext_mem_with(text, &seg, &opts, |sa_pos| { Ok(()) })?;
 ```
 
+`from_lengths` counts empty segments. Their cumulative ends can
+repeat, while `from_ends` requires strictly increasing ends. Keep the original
+lengths to reconstruct a table that contains repeated ends.
+
 For large segment collections, `SegmentedText` automatically builds a bounded
 coarse directory so each lookup searches only a local range of cumulative
 ends. `PlainText` (the default `LimitProvider`) imposes no boundaries and
 monomorphizes to the same code as the un-segmented path, so there is no cost
 when you don't need segments.
+
+`boundary_order` resolves ties when suffixes match up to a segment end
+or the comparison cap. It receives their full logical lengths in both cases.
+For every prefix up to `max_context` symbols long, a custom boundary
+order must keep all suffixes sharing that prefix together.
+For example, place an ending suffix consistently before all continuations
+or after all continuations. A position tie-break can resolve equal lengths.
 
 ## Errors
 

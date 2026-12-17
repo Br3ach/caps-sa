@@ -152,10 +152,9 @@ impl LcpDispatch {
         byte_lcp / k
     }
 
-    /// Total order on two suffixes of `text`. Uses [`Self::lcp`] for the
-    /// shared prefix, then resolves the first differing symbol or — if
-    /// both suffixes are exhausted within `max_ctx` — orders by remaining
-    /// length (shorter is smaller, the convention SAIS and CaPS-SA use).
+    /// Compare two suffixes of `text` by their first differing symbol.
+    /// If they match up to either suffix end or `max_ctx`, the shorter
+    /// suffix sorts first.
     ///
     /// Zero-cost wrapper around [`Self::suffix_cmp_with`] for the
     /// non-segmented case.
@@ -175,11 +174,9 @@ impl LcpDispatch {
     /// come from a segmented view of the text. With [`PlainText`]
     /// this matches [`Self::suffix_cmp`] exactly.
     ///
-    /// The boundary tie-break (when both suffixes hit their limit
-    /// before any byte differs) is delegated to
-    /// [`LimitProvider::boundary_order`]; the default
-    /// "shorter-is-smaller" gives the generalised-SA convention,
-    /// custom impls can flip it (e.g. STAR's spacer-as-largest).
+    /// If the suffixes match up to either logical end or `max_ctx`,
+    /// [`LimitProvider::boundary_order`] resolves the tie using the full
+    /// logical lengths. The default places the shorter suffix first.
     #[inline]
     pub fn suffix_cmp_with<S: Symbol, L: LimitProvider>(
         &self,
