@@ -108,8 +108,9 @@ let opts = ExtMemOpts::default()
     .lcp_memoization(LcpMemoizationPolicy::geometric());
 ```
 
-The two policies act on different phases and compose on the ruSTAR workload:
-the current 32-core GRCh38 + GENCODE v50 A/B measured 171.205 seconds with
+The two policies act on different phases and compose on the ruSTAR workload.
+With activation fixed at 64 entries, the 32-core GRCh38 + GENCODE v50
+comparison measured 171.205 seconds with
 memoization alone and 134.618 seconds with both enabled (21.4% faster), with
 identical output.
 

@@ -87,14 +87,26 @@ The configuration is opaque and non-exhaustive. Its getters expose symbol
 probe, exact-LCP admission, lazy-activation, and per-partition entry limits;
 `with_*` methods take `NonZeroUsize` values and tune them without tying callers
 to the struct layout or admitting zero-valued, ineffective configurations. The
-measured defaults deliberately keep short comparisons on the direct path:
+defaults keep short comparisons on the direct path.
 
 | Parameter | Default | `ExtMemOpts::from_env()` override |
 |---|---:|---|
 | Ordinary probe before lookup | 256 symbols | `CAPS_SA_MEMO_PROBE` |
 | Minimum exact LCP admitted | 1,024 symbols | `CAPS_SA_MEMO_MIN_LCP` |
 | Entries per partition | 4,096 | `CAPS_SA_MEMO_CAPACITY` |
-| Entries learned before lookup | 64 | `CAPS_SA_MEMO_ACTIVATE_ENTRIES` |
+| Phase 4 activation | 64 entries or earlier for long matches | `CAPS_SA_MEMO_ACTIVATE_ENTRIES` |
+
+A partition can spend most of its time rescanning a few very long matches
+before learning 64 distinct entries. At the start of a two-way merge, check
+the table if its size has reached the next checkpoint (1, 2, 4, 8, 16, 32).
+Check once even if the previous merge crossed several checkpoints. If the
+scan finds an exact interval of at least 1,048,576 symbols, enable lookup
+for this merge and the rest of the partition. An interval added or extended
+between checkpoints may go unnoticed if the table stops growing. This can
+delay reuse without changing the suffix order.
+
+An explicit activation count, including 64, disables early activation.
+A capacity below the activation count keeps the partition in training.
 
 `ExtMemOpts::from_env()` also recognizes `CAPS_SA_GEOMETRIC_MEMO=1`. Environment
 variables are parsed only by that explicit constructor; `ExtMemOpts::default()`
@@ -104,7 +116,9 @@ zero-valued numeric overrides retain the defaults.
 Detailed per-call instrumentation is an intentionally unstable diagnostic,
 enabled with `CAPS_SA_MEMO_STATS=1` through `ExtMemOpts::from_env()`. Counters
 are collected only when phase profiling is also enabled, preventing diagnostic
-branches from contaminating ordinary memoized runs.
+branches from contaminating ordinary memoized runs. The profile field
+`adaptive_activation=true` means early activation is allowed. It does
+not count partitions that activated early.
 
 When full, the first prototype still extends an existing endpoint but rejects
 new endpoints. Profiling records capacity rejections. If saturation is common,
@@ -112,6 +126,8 @@ replacement should prefer longer intervals (the empirical note indicates they
 subsume most work), but that complexity is deferred until the data requires it.
 
 ## Prototype evidence (2026-08-12)
+
+The measurements below predate adaptive activation.
 
 The production-shaped check used the deterministic chromosome-21 backbone
 plus every distinct splice-junction flank generated from GENCODE Human v50.

@@ -39,7 +39,8 @@ seconds. All 359,616,038 emitted positions matched the reference.
 
 The opt-in packed-prefix seed was measured against the released v0.7.0
 baseline on the same complete fixture, with one warm-up followed by three
-interleaved measured runs. Values below are medians:
+interleaved measured runs. Both memoized configurations used a fixed
+64-entry threshold. The table reports medians.
 
 | Configuration | Build | User CPU | Peak RSS | Phase 1 | Phase 4 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -65,14 +66,14 @@ matched all 359,616,038 reference positions exactly.
 
 ## Geometric memoization
 
-The table above has geometric memoization enabled on both sides; do not add its
-isolated percentage to the 35.4% release improvement. Its separate direct A/B
-on the complete fixture measured:
+Both sides of the 0.7.0 release comparison used geometric memoization.
+The separate comparison below isolates its effect on the complete fixture.
+The percentages cannot be added to the 35.4% release improvement.
 
 | Policy | Wall | User CPU | Peak RSS |
 | --- | ---: | ---: | ---: |
 | Disabled | 291.710 s | 8,029.81 s | 10,672,468 KiB |
-| Geometric defaults | **267.128 s** | **7,607.24 s** | **9,696,720 KiB** |
+| Geometric, fixed at 64 entries | **267.128 s** | **7,607.24 s** | **9,696,720 KiB** |
 
 That is an **8.43% wall-time** and **5.26% user-CPU** improvement. Smaller or
 less repetitive inputs were neutral or only slightly positive, so the feature
@@ -125,7 +126,7 @@ A single byte-level SIMD compare serves every symbol width through a byte-view d
   hundreds of thousands of short strings.
 - **Geometric LCP memoization** is disabled by default. Enable
   `LcpMemoizationPolicy::geometric()` only after an A/B shows enough reused
-  long contexts to repay table lookups; retain the measured thresholds unless
-  workload-specific profiling supports a change.
+  long contexts to repay table lookups. To reproduce the v0.7.0 activation
+  policy, set the threshold explicitly to 64 entries.
 
 See [`ExtMemOpts`](/caps-sa/reference/api/#extmemopts) for the full set of knobs.

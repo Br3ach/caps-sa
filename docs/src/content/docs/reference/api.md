@@ -81,7 +81,7 @@ Sample-sort / external-memory tuning. `Default::default()` is tuned for genome-s
 | `physical_file_count` | `0` → auto | Physical temp files in the bucket pool. `0` picks one per worker; the `p` logical partition buckets collapse onto this pool. |
 | `ordered_phase4_emit` | `false` | Opt into the bounded ordered emitter (lower transient residency on skewed inputs, slightly slower on balanced ones). |
 | `packed_prefix_seed` | `Disabled` | Optional fixed-depth packed-key seed for external-memory phase 1. `DenseAlphabetOnly` adds no text-sized copy. |
-| `lcp_memoization` | `Disabled` | Optional exact long-LCP reuse. `LcpMemoizationPolicy::geometric()` selects the GRCh38-tuned defaults. |
+| `lcp_memoization` | `Disabled` | Optional exact long-LCP reuse. `LcpMemoizationPolicy::geometric()` uses adaptive activation in development and a fixed 64 entries in v0.7.0. |
 
 `ExtMemOpts` is non-exhaustive. Construct it with `default()` or `from_env()`
 and use its builder methods rather than an external struct literal.
@@ -167,8 +167,11 @@ let opts = ExtMemOpts::default().lcp_memoization(memo);
 | --- | ---: | --- |
 | `probe_symbols` | 256 | Symbols compared normally before an active-table lookup. |
 | `min_lcp_symbols` | 1,024 | Minimum exact LCP admitted to the table. |
-| `activate_after_entries` | 64 | Learned entries required before lookup begins. |
+| `activate_after_entries` | 64 | Long exact matches can activate lookup earlier unless a fixed count was supplied. |
 | `max_entries_per_partition` | 4,096 | Hard bound for one partition-local table. |
+
+`activate_after_entries()` returns 64 for both the adaptive default and a
+fixed count of 64. Copy the configuration to preserve the activation policy.
 
 `ExtMemOpts::from_env()` additionally recognizes
 `CAPS_SA_GEOMETRIC_MEMO`, `CAPS_SA_MEMO_PROBE`,

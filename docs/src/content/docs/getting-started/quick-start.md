@@ -68,9 +68,9 @@ let opts = ExtMemOpts::default()
     .lcp_memoization(LcpMemoizationPolicy::geometric());
 ```
 
-It is intentionally disabled by default. Ordinary short comparisons run
-directly; each partition activates its bounded local table only after learning
-enough exact long-LCP intervals. The complete ruSTAR-shaped GRCh38 + GENCODE
+Memoization is disabled by default. Both benchmarks below used the fixed
+64-entry threshold from v0.7.0. The development version can start lookup
+earlier for very long matches. The complete ruSTAR-shaped GRCh38 + GENCODE
 v50 workload improved by 8.4% in the isolated A/B, while smaller or less
 repetitive inputs can be neutral or slightly slower. See
 [Geometric LCP memoization](/caps-sa/concepts/geometric-memoization/) before

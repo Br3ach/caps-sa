@@ -8,7 +8,7 @@ suffix comparisons revisit the same long matching text intervals. It applies
 to the final partition merges of the external-memory and in-memory sample-sort
 builders. The ordinary direct merge remains the default.
 
-## Enable the measured policy
+## Enable geometric memoization
 
 ```rust
 use caps_sa::{ExtMemOpts, LcpMemoizationPolicy};
@@ -17,10 +17,9 @@ let opts = ExtMemOpts::default()
     .lcp_memoization(LcpMemoizationPolicy::geometric());
 ```
 
-`LcpMemoizationPolicy::geometric()` selects the defaults measured on the
-complete ruSTAR-shaped GRCh38 + GENCODE Human v50 construction. It is the
-recommended entry point; tune the individual thresholds only after measuring
-your own workload.
+`LcpMemoizationPolicy::geometric()` selects adaptive activation in the
+development version. In v0.7.0 it waits for 64 entries. Measure your own
+workload before tuning the individual thresholds.
 
 The equivalent environment-controlled form is useful for experiments:
 
@@ -52,7 +51,7 @@ The isolated comparison measured:
 | Policy | Wall | User CPU | Peak RSS | Output hash |
 | --- | ---: | ---: | ---: | --- |
 | Disabled | 291.710 s | 8,029.81 s | 10,672,468 KiB | `e81c...2000` |
-| Geometric defaults | 267.128 s | 7,607.24 s | 9,696,720 KiB | `e81c...2000` |
+| Geometric, fixed at 64 entries | 267.128 s | 7,607.24 s | 9,696,720 KiB | `e81c...2000` |
 
 That is **8.43% less wall time** and **5.26% less user CPU**, with identical
 output. A focused chromosome-21-plus-junction fixture showed only a small gain,
@@ -86,8 +85,13 @@ The defaults are deliberately conservative:
 | --- | ---: | --- |
 | Probe | 256 symbols | Keep short comparisons on the direct SIMD path. |
 | Minimum exact LCP | 1,024 symbols | Avoid storing intervals too short to repay lookup cost. |
-| Activation | 64 entries | Avoid lookup in partitions that learn little reusable structure. |
+| Activation | 64 entries or earlier for long matches | Avoid repeated scans while the table is small. |
 | Capacity | 4,096 entries | Bound memory and insertion work per partition. |
+
+Between merges, a growing table can activate early if it contains an exact
+match of at least 1,048,576 symbols. Setting an explicit activation count
+with `with_activate_after_entries` or `CAPS_SA_MEMO_ACTIVATE_ENTRIES` keeps
+that count fixed, even for 64. A capacity below the count prevents lookup.
 
 Tables use a compact sorted vector. Hash-based layouts were timing-neutral on
 the complete workload and added about 648 MiB peak RSS, so they were not
@@ -108,9 +112,8 @@ let memo = GeometricMemoizationConfig::default()
 let opts = ExtMemOpts::default().lcp_memoization(memo);
 ```
 
-Sweeps around the defaults did not produce a repeatable improvement on the
-ruSTAR fixture. Treat the controls as workload-specific experimental knobs,
-not values that should routinely be raised.
+Sweeps around the v0.7.0 defaults did not produce a repeatable improvement
+on the ruSTAR fixture. Tune these controls only after measuring your workload.
 
 For the exact interval invariant, implementation design, instrumentation, and
 full experiment history, see the

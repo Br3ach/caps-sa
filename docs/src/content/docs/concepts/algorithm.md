@@ -43,10 +43,10 @@ jump directly to its known endpoint.
 
 The implementation keeps this optimization out of ordinary short comparisons:
 
-1. compare 256 symbols normally before consulting a table;
-2. admit only exact LCPs of at least 1,024 symbols;
-3. activate lookup only after a partition has learned 64 entries; and
-4. cap each partition-local table at 4,096 entries.
+1. Compare 256 symbols normally before consulting a table.
+2. Admit only exact LCPs of at least 1,024 symbols.
+3. Activate lookup after 64 entries or earlier for very long exact matches.
+4. Cap each partition-local table at 4,096 entries.
 
 Tables belong to individual partition cascades, so there is no cross-thread
 write contention and their lifetime is naturally bounded. The policy is off by

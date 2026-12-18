@@ -142,7 +142,7 @@ impl ExtMemOpts {
     /// - `CAPS_SA_GEOMETRIC_MEMO=1|true|yes|on`: geometric LCP memoization
     /// - `CAPS_SA_MEMO_PROBE`: ordinary symbols compared before table lookup
     /// - `CAPS_SA_MEMO_MIN_LCP`: minimum exact LCP admitted to the table
-    /// - `CAPS_SA_MEMO_ACTIVATE_ENTRIES`: entries learned before table lookup
+    /// - `CAPS_SA_MEMO_ACTIVATE_ENTRIES`: fixed entry count, disabling early lookup
     /// - `CAPS_SA_MEMO_CAPACITY`: maximum entries per partition table
     /// - `CAPS_SA_MEMO_STATS=1|true|yes|on`: detailed memoization counters
     ///
@@ -1843,7 +1843,7 @@ where
         if let Some(config) = memo_config.filter(|_| memo_profiled) {
             let stats = *memo_stats.lock().expect("memo profile mutex poisoned");
             profile_log(&format!(
-                "geometric memo probe={} min_lcp={} cap={} activate_entries={} tables={} active_tables={} table_bins=[{},{},{},{},{},{}] calls={} training_direct={} probe_resolved={} lookups={} direct_hits={} gap_hits={} gap_mismatches={} gap_caps={} misses={} inserts={} extensions={} cap_rejects={} final_entries={} max_entries={} unique_diagonals={} singleton_diagonals={} max_entries_per_diagonal={} lookup_steps={} insert_steps={} insert_shifts={} scanned_matches={} skipped_matches={}",
+                "geometric memo probe={} min_lcp={} cap={} activate_entries={} tables={} active_tables={} table_bins=[{},{},{},{},{},{}] calls={} training_direct={} probe_resolved={} lookups={} direct_hits={} gap_hits={} gap_mismatches={} gap_caps={} misses={} inserts={} extensions={} cap_rejects={} final_entries={} max_entries={} unique_diagonals={} singleton_diagonals={} max_entries_per_diagonal={} lookup_steps={} insert_steps={} insert_shifts={} scanned_matches={} skipped_matches={} adaptive_activation={}",
                 config.probe,
                 config.min_lcp,
                 config.capacity,
@@ -1878,6 +1878,7 @@ where
                 stats.insert_shifts,
                 stats.scanned_matches,
                 stats.skipped_matches,
+                config.next_check < config.activate_entries,
             ));
         }
     }
@@ -2299,7 +2300,8 @@ impl<I: Index> CascadeWorkspace<I> {
                 let xy_end = x_end + l2;
                 let dst_end = dst_off + l1 + l2;
                 if let Some(memo) = memo.as_deref_mut() {
-                    if memo.is_active() && memo_profiled {
+                    let active = memo.active_for_merge();
+                    if active && memo_profiled {
                         sample_sort::merge_memoized_profiled(
                             text,
                             lp,
@@ -2313,7 +2315,7 @@ impl<I: Index> CascadeWorkspace<I> {
                             dispatch,
                             memo,
                         );
-                    } else if memo.is_active() {
+                    } else if active {
                         sample_sort::merge_memoized(
                             text,
                             lp,
@@ -2591,6 +2593,51 @@ mod tests {
                 max_extra_bytes: 12_345,
             }
         );
+    }
+
+    #[test]
+    fn phase4_reuses_long_interval_at_next_merge() {
+        // The first pair proves A^n C < A^n G. The second pair starts one
+        // symbol later on the same diagonal, before a second entry exists.
+        fn check<I: Index>(profiled: bool) {
+            let n = 1 << 20;
+            let offset = n + 1;
+            let mut text = vec![b'A'; 2 * offset];
+            text[n] = b'C';
+            text[offset + n] = b'G';
+            let default = GeometricMemoizationConfig::default();
+            let fixed = default.with_activate_after_entries(NonZeroUsize::new(64).unwrap());
+            let small = default.with_max_entries_per_partition(NonZeroUsize::new(63).unwrap());
+            let exact = default.with_max_entries_per_partition(NonZeroUsize::new(64).unwrap());
+            for (config, early) in [
+                (fixed, false),
+                (small, false),
+                (exact, true),
+                (default, true),
+            ] {
+                let mut memo = GeometricMemo::new(config.into());
+                let positions = [0, offset, 1, offset + 1].map(I::from_usize);
+                let workspace = CascadeWorkspace::from_soa(positions.to_vec(), vec![I::zero(); 4]);
+                let result = workspace.cascade_merge_impl(
+                    &text,
+                    &PlainText::new(text.len()),
+                    &[0, 1, 2, 3, 4],
+                    usize::MAX,
+                    LcpDispatch::detect(),
+                    Some(&mut memo),
+                    profiled,
+                );
+                assert_eq!(result, [0, offset, 1, offset + 1].map(I::from_usize));
+                assert_eq!(memo.is_active(), early);
+                let stats = memo.finish();
+                assert_eq!(stats.skipped_matches > 0, early);
+                if profiled {
+                    assert_eq!(stats.direct_hits > 0, early);
+                }
+            }
+        }
+        check::<u32>(true);
+        check::<u64>(false);
     }
 
     #[test]
