@@ -56,10 +56,11 @@ jump directly to its known endpoint.
 
 The implementation keeps this optimization out of ordinary short comparisons:
 
-1. compare 256 symbols normally before consulting a table;
-2. admit only exact LCPs of at least 1,024 symbols;
-3. reuse intervals immediately in phase 1 and after 64 entries in phase 4;
-4. cap each table at 4,096 entries.
+1. Compare 256 symbols normally before consulting a table.
+2. Admit only exact LCPs of at least 1,024 symbols.
+3. Reuse intervals immediately in phase 1. Phase 4 starts lookup after 64
+   entries or earlier for very long exact matches.
+4. Cap each table at 4,096 entries.
 
 Each eligible subarray shares one table across its final merges, including
 those of separate packed groups. Phase 4 gives each partition its own

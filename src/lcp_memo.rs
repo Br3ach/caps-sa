@@ -12,6 +12,7 @@ const DEFAULT_PROBE: usize = 256;
 const DEFAULT_MIN_LCP: usize = 1_024;
 const DEFAULT_CAPACITY: usize = 4_096;
 const DEFAULT_ACTIVATE_ENTRIES: usize = 64;
+const LONG_INTERVAL_SYMBOLS: usize = 1 << 20;
 
 /// Controls whether LCP comparisons use geometric memoization.
 ///
@@ -34,7 +35,7 @@ impl Default for LcpMemoizationPolicy {
 }
 
 impl LcpMemoizationPolicy {
-    /// Enable geometric memoization with the GRCh38-tuned defaults.
+    /// Enable geometric memoization with adaptive activation.
     ///
     /// This is equivalent to
     /// `LcpMemoizationPolicy::Geometric(GeometricMemoizationConfig::default())`
@@ -52,8 +53,7 @@ impl From<GeometricMemoizationConfig> for LcpMemoizationPolicy {
 
 /// Tuning controls for [`LcpMemoizationPolicy::Geometric`].
 ///
-/// The defaults were selected on a complete ruSTAR-shaped GRCh38 plus GENCODE
-/// workload. Each phase 4 partition cascade gets a separate table.
+/// Each phase 4 partition cascade gets a separate table.
 /// With `phase1_memoization(true)`, the final merges of each task-local
 /// external phase 1 sort share one additional table.
 ///
@@ -71,17 +71,17 @@ impl From<GeometricMemoizationConfig> for LcpMemoizationPolicy {
 pub struct GeometricMemoizationConfig {
     probe_symbols: NonZeroUsize,
     min_lcp_symbols: NonZeroUsize,
-    activate_after_entries: NonZeroUsize,
+    // None allows early activation. Explicit counts, including 64, are fixed.
+    activate_after_entries: Option<NonZeroUsize>,
     max_entries_per_partition: NonZeroUsize,
 }
 
 impl GeometricMemoizationConfig {
-    /// The default configuration measured on ruSTAR-shaped GRCh38 plus
-    /// GENCODE input.
+    /// Default thresholds with early activation for long exact matches.
     pub const DEFAULT: Self = Self {
         probe_symbols: NonZeroUsize::new(DEFAULT_PROBE).unwrap(),
         min_lcp_symbols: NonZeroUsize::new(DEFAULT_MIN_LCP).unwrap(),
-        activate_after_entries: NonZeroUsize::new(DEFAULT_ACTIVATE_ENTRIES).unwrap(),
+        activate_after_entries: None,
         max_entries_per_partition: NonZeroUsize::new(DEFAULT_CAPACITY).unwrap(),
     };
 
@@ -111,13 +111,21 @@ impl GeometricMemoizationConfig {
         self
     }
 
-    /// Number of learned entries required for phase-4 activation.
     /// Task-local phase 1 final merges probe immediately.
+    /// Entry threshold for phase-4 lookup. By default a partition can also activate
+    /// earlier at a merge boundary after learning a match of at least
+    /// 1,048,576 symbols. A capacity below the threshold keeps training only.
+    ///
+    /// Both the default and an explicit threshold of 64 return 64. Copy the
+    /// configuration to preserve the activation policy when changing other settings.
     pub const fn activate_after_entries(&self) -> usize {
-        self.activate_after_entries.get()
+        match self.activate_after_entries {
+            Some(count) => count.get(),
+            None => DEFAULT_ACTIVATE_ENTRIES,
+        }
     }
 
-    /// Return this configuration with a new lazy-activation threshold.
+    /// Set a fixed threshold, disabling early activation even for 64 entries.
     ///
     /// If this exceeds [`Self::max_entries_per_partition`], that partition
     /// remains in the training kernel for its entire lifetime.
@@ -125,7 +133,7 @@ impl GeometricMemoizationConfig {
         mut self,
         activate_after_entries: NonZeroUsize,
     ) -> Self {
-        self.activate_after_entries = activate_after_entries;
+        self.activate_after_entries = Some(activate_after_entries);
         self
     }
 
@@ -158,15 +166,24 @@ pub(crate) struct MemoConfig {
     pub(crate) min_lcp: usize,
     pub(crate) capacity: usize,
     pub(crate) activate_entries: usize,
+    pub(crate) next_check: usize,
 }
 
 impl From<GeometricMemoizationConfig> for MemoConfig {
     fn from(config: GeometricMemoizationConfig) -> Self {
+        let activate_entries = config.activate_after_entries();
+        let capacity = config.max_entries_per_partition();
         Self {
             probe: config.probe_symbols.get(),
             min_lcp: config.min_lcp_symbols.get(),
-            capacity: config.max_entries_per_partition.get(),
-            activate_entries: config.activate_after_entries.get(),
+            capacity,
+            activate_entries,
+            // A checkpoint at the activation threshold is never reached in training.
+            next_check: if config.activate_after_entries.is_none() && capacity >= activate_entries {
+                1
+            } else {
+                activate_entries
+            },
         }
     }
 }
@@ -313,6 +330,32 @@ impl GeometricMemo {
     #[inline]
     pub(crate) fn is_active(&self) -> bool {
         self.entries.len() >= self.config.activate_entries
+    }
+
+    /// Choose the kernel once per run pair. Tracking rescans on each training
+    /// insertion slowed ordinary merges even without early activation.
+    #[inline]
+    pub(crate) fn active_for_merge(&mut self) -> bool {
+        let n = self.entries.len();
+        if n < self.config.activate_entries && n >= self.config.next_check {
+            self.check_long_intervals(n);
+        }
+        self.is_active()
+    }
+
+    // Keep this occasional scan out of the merge dispatch code. A merge can add many
+    // entries, so skip crossed checkpoints. Only the default threshold takes
+    // this path, bounding n below 64 and the number of scans at six.
+    #[inline(never)]
+    fn check_long_intervals(&mut self, n: usize) {
+        self.config.next_check = (n + 1).next_power_of_two();
+        if self
+            .entries
+            .iter()
+            .any(|e| e.end - e.start >= LONG_INTERVAL_SYMBOLS)
+        {
+            self.config.activate_entries = 1;
+        }
     }
 
     #[inline]
@@ -707,7 +750,7 @@ impl GeometricMemo {
     }
 
     fn add_skipped<const STATS: bool>(&mut self, value: usize) {
-        // Unit tests also check reuse through the unprofiled phase-1 merge.
+        // Unit tests also verify reuse through the unprofiled merge.
         if STATS || cfg!(test) {
             self.stats.skipped_matches = self.stats.skipped_matches.saturating_add(value as u64);
         }
@@ -731,6 +774,7 @@ mod tests {
             min_lcp: 128,
             capacity: 64,
             activate_entries: 1,
+            next_check: 1,
         }
     }
 
@@ -804,6 +848,32 @@ mod tests {
     }
 
     #[test]
+    fn early_activation_checks_only_at_growth_boundaries() {
+        let mut memo = GeometricMemo::new(GeometricMemoizationConfig::default().into());
+        assert!(!memo.active_for_merge());
+        // One merge crossed both the one- and two-entry checkpoints.
+        for diagonal in 1..=3 {
+            memo.insert_exact::<false>(1, diagonal, LONG_INTERVAL_SYMBOLS - 1);
+        }
+        assert!(!memo.active_for_merge());
+        // Extending an existing interval does not rescan a stationary table.
+        memo.insert_exact::<false>(0, 1, LONG_INTERVAL_SYMBOLS);
+        assert!(!memo.active_for_merge());
+        memo.insert_exact::<false>(0, 4, DEFAULT_MIN_LCP);
+        assert!(memo.active_for_merge());
+        assert!(memo.is_active());
+    }
+
+    #[test]
+    fn short_intervals_still_activate_at_the_entry_threshold() {
+        let mut memo = GeometricMemo::new(GeometricMemoizationConfig::default().into());
+        for diagonal in 1..=64 {
+            memo.insert_exact::<false>(0, diagonal, DEFAULT_MIN_LCP);
+            assert_eq!(memo.active_for_merge(), diagonal == 64);
+        }
+    }
+
+    #[test]
     fn capped_match_is_not_admitted_as_exact() {
         let text = repeated_blocks();
         let dispatch = LcpDispatch::detect();
@@ -843,6 +913,7 @@ mod tests {
             min_lcp: 8,
             capacity: 1_024,
             activate_entries: 1,
+            next_check: 1,
         });
         for _ in 0..20_000 {
             let p = next() as usize % (text.len() - 1);
@@ -880,6 +951,7 @@ mod tests {
                 min_lcp: 8,
                 capacity,
                 activate_entries: 64,
+                next_check: 64,
             });
             for _ in 0..20_000 {
                 let mut p = rng.random_range(0..503usize);

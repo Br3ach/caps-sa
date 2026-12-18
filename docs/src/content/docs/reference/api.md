@@ -194,8 +194,14 @@ let opts = ExtMemOpts::default().lcp_memoization(memo);
 | --- | ---: | --- |
 | `probe_symbols` | 256 | Symbols compared normally before an active-table lookup. |
 | `min_lcp_symbols` | 1,024 | Minimum exact LCP admitted to the table. |
-| `activate_after_entries` | 64 | Entries required before phase 4 lookup. Phase 1 can reuse the first entry immediately. |
+| `activate_after_entries` | 64 | Phase 4 can start earlier for long exact matches. Phase 1 can reuse the first entry immediately. |
 | `max_entries_per_partition` | 4,096 | Maximum entries per phase 1 task or phase 4 partition table. |
+
+A growing phase 4 table can activate at a merge boundary after learning
+a match of at least 1,048,576 symbols. Setting an explicit activation count
+disables early lookup. The getter returns 64 for both the adaptive default
+and a fixed count of 64.
+Copy the configuration to preserve its activation policy.
 
 Tuning variables include `CAPS_SA_MEMO_PROBE`,
 `CAPS_SA_MEMO_MIN_LCP`, `CAPS_SA_MEMO_ACTIVATE_ENTRIES`, and
